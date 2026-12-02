@@ -99,6 +99,11 @@ func GetUserPresence(provider PresenceProvider, userID int64) (PresenceDTO, erro
 	if err != nil {
 		return PresenceDTO{}, err
 	}
+	// 活跃连接比设备上报更及时，单查和批量查询应返回相同的口径。
+	if presence.LastActiveAt != "" {
+		presence.LastSeenAt = presence.LastActiveAt
+		return presence, nil
+	}
 	if DB == nil {
 		return presence, nil
 	}
@@ -129,12 +134,14 @@ func BatchUserPresence(provider PresenceProvider, userIDs []int64) ([]PresenceDT
 		return nil, err
 	}
 	missingIDs := make([]int64, 0, len(result))
-	for _, item := range result {
-		if item.LastActiveAt == "" {
-			missingIDs = append(missingIDs, item.UserID)
+	for i := range result {
+		if result[i].LastActiveAt != "" {
+			result[i].LastSeenAt = result[i].LastActiveAt
+		} else {
+			missingIDs = append(missingIDs, result[i].UserID)
 		}
 	}
-	if len(missingIDs) == 0 {
+	if len(missingIDs) == 0 || DB == nil {
 		return result, nil
 	}
 	var seenRows []struct {
@@ -150,9 +157,7 @@ func BatchUserPresence(provider PresenceProvider, userIDs []int64) ([]PresenceDT
 		seenByUser[row.UserID] = row.LastSeen
 	}
 	for i := range result {
-		if result[i].LastActiveAt != "" {
-			result[i].LastSeenAt = result[i].LastActiveAt
-		} else {
+		if result[i].LastActiveAt == "" {
 			result[i].LastSeenAt = timeString(seenByUser[result[i].UserID])
 		}
 	}

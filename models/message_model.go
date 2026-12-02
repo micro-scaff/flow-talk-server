@@ -2,6 +2,7 @@ package models
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -221,27 +222,49 @@ func matchesMessageRequest(saved Message, conversationID int64, messageType stri
 
 // ListMessages 按消息 ID 游标分页查询历史消息。
 func ListMessages(userID int64, conversationID int64, beforeID int64, limit int, aroundIDs ...int64) (MessagePageDTO, error) {
-	if beforeID < 0 || (len(aroundIDs) > 0 && (aroundIDs[0] < 0 || (aroundIDs[0] > 0 && beforeID > 0))) {
+	aroundID := int64(0)
+	if len(aroundIDs) > 0 {
+		aroundID = aroundIDs[0]
+	}
+	return ListMessageSnapshot(userID, conversationID, beforeID, limit, aroundID, nil)
+}
+
+// ListMessageSnapshot 从同一数据库快照读取成员权限、历史窗口和失效的缓存消息。
+func ListMessageSnapshot(userID, conversationID, beforeID int64, limit int, aroundID int64, knownIDs []int64) (MessagePageDTO, error) {
+	if beforeID < 0 || aroundID < 0 || (aroundID > 0 && beforeID > 0) || len(knownIDs) > 1000 {
 		return MessagePageDTO{}, ErrValidation
 	}
-	if err := EnsureMessageAccess(userID, conversationID); err != nil {
-		return MessagePageDTO{}, err
-	}
+	var page MessagePageDTO
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := ensureActiveMemberWithDB(tx, userID, conversationID); err != nil {
+			return err
+		}
+		var err error
+		page, err = listMessagePage(tx, conversationID, beforeID, limit, aroundID)
+		if err != nil {
+			return err
+		}
+		page.UnavailableIDs, err = listUnavailableMessageIDs(tx, conversationID, knownIDs)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return page, err
+}
 
+func listMessagePage(tx *gorm.DB, conversationID, beforeID int64, limit int, aroundID int64) (MessagePageDTO, error) {
 	pageLimit := normalizeMessagePageLimit(limit)
 	// 多查 1 条用于判断 has_more，不需要额外 COUNT。
 	// 聊天历史通常只关心“是否还有上一页”，COUNT 大表成本更高。
 	queryLimit := pageLimit + 1
 
-	query := DB.Model(&Message{}).Where("conversation_id = ? AND status = ?", conversationID, MessageStatusNormal)
+	query := tx.Model(&Message{}).Where("conversation_id = ? AND status = ?", conversationID, MessageStatusNormal)
 	if beforeID > 0 {
 		query = query.Where("id < ?", beforeID)
 	}
 
 	// 搜索定位窗口以目标消息为中心，避免用户必须连续加载多页才能找到命中。
 	var following []Message
-	if len(aroundIDs) > 0 && aroundIDs[0] > 0 {
-		target := aroundIDs[0]
+	if aroundID > 0 {
+		target := aroundID
 		var count int64
 		if err := query.Session(&gorm.Session{}).Where("id = ?", target).Count(&count).Error; err != nil {
 			return MessagePageDTO{}, err
@@ -286,24 +309,15 @@ func ListMessages(userID int64, conversationID int64, beforeID int64, limit int,
 	}, nil
 }
 
-// ListUnavailableMessageIDs 校准客户端已经缓存的分页。撤回通知可能在离线期间丢失，
+// listUnavailableMessageIDs 校准客户端已经缓存的分页。撤回通知可能在离线期间丢失，
 // 客户端回传已缓存的 ID 后，服务端返回当前不再可见的记录，而无需重新下载各页正文。
-func ListUnavailableMessageIDs(userID, conversationID int64, knownIDs []int64) ([]int64, error) {
-	if len(knownIDs) == 0 {
-		return nil, nil
-	}
-	if len(knownIDs) > 1000 {
-		return nil, ErrValidation
-	}
-	if err := EnsureMessageAccess(userID, conversationID); err != nil {
-		return nil, err
-	}
+func listUnavailableMessageIDs(tx *gorm.DB, conversationID int64, knownIDs []int64) ([]int64, error) {
 	positive := uniquePositiveIDs(knownIDs)
 	if len(positive) == 0 {
 		return nil, nil
 	}
 	var visible []int64
-	if err := DB.Model(&Message{}).Where("conversation_id = ? AND status = ? AND id IN ?", conversationID, MessageStatusNormal, positive).
+	if err := tx.Model(&Message{}).Where("conversation_id = ? AND status = ? AND id IN ?", conversationID, MessageStatusNormal, positive).
 		Pluck("id", &visible).Error; err != nil {
 		return nil, err
 	}

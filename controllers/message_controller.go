@@ -95,12 +95,7 @@ func (ctl MessageController) Index(c *gin.Context) {
 		return
 	}
 
-	page, err := models.ListMessages(user.ID, req.ConversationID, req.BeforeID, req.Limit, req.AroundID)
-	if err != nil {
-		writeMessageError(c, err)
-		return
-	}
-	page.UnavailableIDs, err = models.ListUnavailableMessageIDs(user.ID, req.ConversationID, req.KnownIDs)
+	page, err := models.ListMessageSnapshot(user.ID, req.ConversationID, req.BeforeID, req.Limit, req.AroundID, req.KnownIDs)
 	if err != nil {
 		writeMessageError(c, err)
 		return

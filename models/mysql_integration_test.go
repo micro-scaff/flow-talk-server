@@ -104,8 +104,10 @@ func TestMySQLConversationLifecycle(t *testing.T) {
 	if err != nil || revised.LastMessageID != first.ID || revised.Revision <= state.Revision {
 		t.Fatalf("recall must update summary with a newer revision: %+v %v", revised, err)
 	}
-	if missing, err := ListUnavailableMessageIDs(member.ID, group.ID, []int64{first.ID, second.ID}); err != nil || len(missing) != 1 || missing[0] != second.ID {
-		t.Fatalf("cache should be told to drop recalled messages: %v %v", missing, err)
+	if page, err := ListMessageSnapshot(member.ID, group.ID, 0, 1, first.ID, []int64{first.ID, second.ID}); err != nil ||
+		len(page.UnavailableIDs) != 1 || page.UnavailableIDs[0] != second.ID ||
+		len(page.Items) != 1 || page.Items[0].ID != first.ID {
+		t.Fatalf("incorrect message window or cache invalidation: %+v %v", page, err)
 	}
 	if _, err := ListMessages(outsider.ID, group.ID, 0, 30); !errors.Is(err, ErrMessageForbidden) {
 		t.Fatalf("outsider retained history access: %v", err)
