@@ -29,15 +29,18 @@ type SendMessageRequest struct {
 
 // ListMessagesRequest 是分页拉取历史消息的请求体。
 type ListMessagesRequest struct {
-	ConversationID int64 `json:"conversation_id" binding:"required"`
-	BeforeID       int64 `json:"before_id"`
-	Limit          int   `json:"limit"`
+	ConversationID int64   `json:"conversation_id" binding:"required"`
+	BeforeID       int64   `json:"before_id"`
+	AroundID       int64   `json:"around_id"`
+	KnownIDs       []int64 `json:"known_ids"`
+	Limit          int     `json:"limit"`
 }
 
 // MarkReadRequest 是标记会话已读的请求体。
 type MarkReadRequest struct {
-	ConversationID    int64 `json:"conversation_id" binding:"required"`
-	LastReadMessageID int64 `json:"last_read_message_id" binding:"required"`
+	ConversationID    int64   `json:"conversation_id" binding:"required"`
+	LastReadMessageID int64   `json:"last_read_message_id" binding:"required"`
+	ReceiptMessageIDs []int64 `json:"receipt_message_ids"`
 }
 
 // RecallMessageRequest 是撤回消息的请求体。
@@ -68,10 +71,8 @@ func (ctl MessageController) Create(c *gin.Context) {
 	if result.Created {
 		memberIDs, err := models.ListActiveConversationMemberIDs(message.ConversationID)
 		if err != nil {
-			writeMessageError(c, err)
-			return
-		}
-		if err := publishCreatedMessageUpdates(ctl.Bus, ctl.Hub, memberIDs, message); err != nil {
+			log.Printf("消息已保存但读取通知成员失败: message_id=%d err=%v", message.ID, err)
+		} else if err := publishCreatedMessageUpdates(ctl.Bus, ctl.Hub, memberIDs, message); err != nil {
 			// 消息已经在事务中持久化，实时广播属于可恢复的增量通知。
 			// 这里仍返回成功，客户端会通过历史消息/会话快照校准，避免重试时得到误导性的 500。
 			log.Printf("消息已保存但实时状态发布失败: message_id=%d err=%v", message.ID, err)
@@ -94,7 +95,12 @@ func (ctl MessageController) Index(c *gin.Context) {
 		return
 	}
 
-	page, err := models.ListMessages(user.ID, req.ConversationID, req.BeforeID, req.Limit)
+	page, err := models.ListMessages(user.ID, req.ConversationID, req.BeforeID, req.Limit, req.AroundID)
+	if err != nil {
+		writeMessageError(c, err)
+		return
+	}
+	page.UnavailableIDs, err = models.ListUnavailableMessageIDs(user.ID, req.ConversationID, req.KnownIDs)
 	if err != nil {
 		writeMessageError(c, err)
 		return
@@ -115,7 +121,7 @@ func (ctl MessageController) MarkRead(c *gin.Context) {
 		return
 	}
 
-	state, err := models.MarkConversationRead(user.ID, req.ConversationID, req.LastReadMessageID)
+	state, err := models.MarkConversationRead(user.ID, req.ConversationID, req.LastReadMessageID, req.ReceiptMessageIDs...)
 	if err != nil {
 		writeMessageError(c, err)
 		return
@@ -143,13 +149,12 @@ func (ctl MessageController) Recall(c *gin.Context) {
 		return
 	}
 
-	if err := models.RecallMessage(user.ID, req.MessageID); err != nil {
+	message, err := models.FindMessageByID(req.MessageID)
+	if err != nil {
 		writeMessageError(c, err)
 		return
 	}
-
-	message, err := models.FindMessageByID(req.MessageID)
-	if err != nil {
+	if err := models.RecallMessage(user.ID, req.MessageID); err != nil {
 		writeMessageError(c, err)
 		return
 	}
@@ -161,6 +166,7 @@ func (ctl MessageController) Recall(c *gin.Context) {
 		Change: models.ConversationChangedPayload{
 			ConversationID: message.ConversationID,
 			ChangeType:     models.ConversationChangeMessage,
+			MessageID:      message.ID,
 		},
 	}); err != nil {
 		log.Printf("消息已撤回但实时通知失败: message_id=%d err=%v", req.MessageID, err)
@@ -178,6 +184,8 @@ func writeMessageError(c *gin.Context, err error) {
 		errors.Is(err, models.ErrInvalidMessageContent),
 		errors.Is(err, models.ErrReadCursorInvalid):
 		responses.Error(c, http.StatusBadRequest, "参数校验失败")
+	case errors.Is(err, models.ErrMessageIdempotencyConflict):
+		responses.Error(c, http.StatusConflict, err.Error())
 	case errors.Is(err, models.ErrMessageForbidden),
 		errors.Is(err, models.ErrConversationForbidden):
 		responses.Error(c, http.StatusForbidden, "无权操作该消息")

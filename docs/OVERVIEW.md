@@ -33,7 +33,7 @@
 
 ### v4：实时通信
 
-- `/api/ws?token={jwt}&device_id={device_id}` WebSocket 建连鉴权
+- `/api/ws?ticket={ticket}&device_id={device_id}` WebSocket 建连鉴权
 - `ping` / `pong` 应用层心跳
 - WebSocket `message.send` 复用 v3 消息写入逻辑
 - `message.ack` 确认入库
@@ -44,7 +44,7 @@
 ### v5：设备与离线
 
 - 当前用户设备记录上报、查询和删除
-- 当前表结构每个用户只保存一条设备 JSON；重复上报会覆盖原记录
+- 设备按用户和设备 ID 记录，每台设备独立更新
 - WebSocket 建连或收到事件时刷新该用户设备记录的最近活跃时间
 - 离线用户不依赖实时投递，上线后通过会话列表、未读数和历史消息补齐
 - 设备详情保存为客户端上报的 JSON，服务端不限制内部字段
@@ -130,7 +130,7 @@ HTTP / WebSocket
 
 - JWT 使用 HS256，只包含用户 ID、用户名、签发时间和过期时间。
 - 当前没有 refresh token、主动登出或 token 黑名单；token 失效后需要重新登录。
-- 本地用户密码不做加密或哈希，注册时原样保存在 `users.password`，登录时直接比较明文。
+- 本地账号按项目约定使用明文密码。注册时将密码原样写入 `users.password`，登录时直接比较输入值和数据库中的值。
 - 普通 API 请求体统一限制为 5 MiB；注册接口为容纳最大 10 MiB 的 Base64 头像，单独使用 14 MiB 请求体上限；WebSocket 单事件限制为 64 KiB，multipart 资源上传使用独立的 100 MiB 上限。
 - 内置 `demo` 外部登录只校验 access token 非空，不代表真实第三方认证。
 - 外部用户再次登录时只同步昵称和头像，不覆盖内部禁用状态；已禁用用户不能换取新的 IM JWT。
@@ -158,7 +158,7 @@ HTTP / WebSocket
 | 移除普通成员 | 允许 | 允许 | 拒绝 |
 | 移除管理员 | 允许 | 拒绝 | 拒绝 |
 | 设置 admin/member | 允许 | 拒绝 | 拒绝 |
-| 退出群聊 | 拒绝，需先实现群主转让 | 允许 | 允许 |
+| 退出群聊 | 需先转让群主 | 允许 | 允许 |
 
 ### 消息写入
 
@@ -187,7 +187,7 @@ WebSocket 连接由单进程 `WSHub` 管理。一个用户可以同时有多条�
 
 - 在线成员：通过本进程 WebSocket 连接实时投递
 - 同一用户多连接：发送方自己的其它连接也会收到 `message.deliver`，用于多端同步
-- 慢连接：每条连接的发送队列长度为 32，队列满时放弃本次实时投递
+- 慢连接：每条连接的发送队列长度为 32，队列满时断开慢连接，引导重连后通过 HTTP 快照补齐
 - 离线成员：不实时投递，依靠历史消息、会话列表和未读数补齐
 - 多实例：启用 Redis 后通过 `RealtimeBus` 发布 `message.deliver`、`presence.changed`、`conversation.unread.changed` 和 `conversation.changed`，每个节点订阅后只投递自己的本机连接
 
@@ -217,7 +217,7 @@ messages
   文本、图片、文件、系统消息，支持幂等发送
 
 user_devices
-  每个用户一条设备 JSON 数据、最近活跃时间
+  每个用户可保存多条设备 JSON 和最近活跃时间
 
 message_receipts
   单条消息的 已读/未读 回执
@@ -427,7 +427,7 @@ POST   /api/messages/read
 POST   /api/messages/unread
 ```
 
-设备表当前对 `user_id` 建唯一约束，因此上述列表接口目前最多返回一条记录，接口保留数组形态是为了以后扩展真正的多设备模型。`DELETE /api/devices` 按当前登录用户删除整条设备记录，不接收 `device_id`。
+设备表按 `(user_id, device_id)` 建唯一约束。Web 通过 `DELETE /api/devices?device_id=...` 删除当前账号的一条设备上报记录。旧客户端省略参数时保留按当前账号清除全部上报的行为。
 
 设备上报请求示例：
 
@@ -486,7 +486,7 @@ POST   /api/messages/unread
 ```text
 POST /api/resources/upload
 GET  /api/users?all=true
-GET  /api/ws?token={jwt}&device_id={device_id}
+GET  /api/ws?ticket={ticket}&device_id={device_id}
 GET  /api/admin/users
 ```
 
@@ -494,7 +494,7 @@ GET  /api/admin/users
 
 `GET /api/admin/users` 是兼容旧客户端的用户列表别名，行为与 `GET /api/users` 相同，并不是独立的管理员权限系统。
 
-资源上传使用 `multipart/form-data`，字段为 `file` 和 `type`。`type` 只支持 `image`、`video`，请求体上限为 100 MiB；文件按当前用户和纳秒时间戳保存到 `static/images` 或 `static/videos`。服务端同时校验扩展名白名单和常见格式文件头；当前仍不做病毒扫描或内容审核。上传后的 `/api/static/*` 地址是公开静态资源，不要求 JWT。
+资源上传使用 `multipart/form-data`。提供 `file`、`type`、`purpose`，聊天附件还须提供 `conversation_id`。头像可公开读取，附件只允许有权查看对应正常消息的成员读取；未绑定附件由上传者临时预览，超过 24 小时后进入清理。
 
 `/api/admin/users` 与其它业务接口一样需要 JWT；WebSocket 则在协议升级前单独校验 query 中的 token。
 
@@ -503,17 +503,17 @@ GET  /api/admin/users
 建连地址：
 
 ```text
-GET /api/ws?token={jwt}&device_id={device_id}
+GET /api/ws?ticket={ticket}&device_id={device_id}
 ```
 
-`token` 必填。`device_id` 可选，仅保存在连接快照中；它不会在 `user_devices` 中定位一条独立设备记录。服务端会按当前用户刷新唯一设备记录的最近活跃时间。
+客户端用登录 JWT 调用 `POST /api/ws/ticket` 换取 60 秒握手凭据。`device_id` 可选，存在对应设备记录时刷新该条记录。
 
 当前连接约束：
 
 - 单个事件最大 64 KiB。
 - 服务端 75 秒未读到任何客户端事件时回收连接。
 - 单次 WebSocket 写入超时为 10 秒。
-- 升级器当前允许任意 Origin，只适合开发联调；正式环境应限制可信前端来源。
+- 浏览器的 Origin 须与服务同源或位于 `http.allowed_origins`。连接遵循原登录令牌有效期，并周期复查用户状态。
 
 统一事件信封：
 
@@ -672,7 +672,7 @@ GET /api/ws?token={jwt}&device_id={device_id}
 1. 新用户调用 `POST /api/auth/register`；注册成功会同时返回用户资料和 JWT，无需再调用登录接口。
 2. 已有用户调用 `POST /api/auth/login` 获取新的 JWT。
 3. HTTP 接口通过 `Authorization: Bearer <jwt>` 传入 JWT。
-4. WebSocket 通过 `/api/ws?token={jwt}&device_id={device_id}` 建连。
+4. WebSocket 通过 `/api/ws?ticket={ticket}&device_id={device_id}` 建连。
 5. 服务端每次 HTTP 鉴权和 WebSocket 建连都会查询用户状态，禁用用户不能继续建立新的访问链路。
 
 ### 外部身份登录
@@ -721,29 +721,29 @@ GET /api/ws?token={jwt}&device_id={device_id}
 - 当前未读数基于已读游标计算，数据量变大后可以再做缓存或冗余计数。
 - WebSocket 连接 75 秒没有收到应用事件会被服务端回收；客户端应每 25 到 30 秒发送一次 `ping`。
 - `presence.changed`、`conversation.unread.changed` 和 `conversation.changed` 是增量通知；登录初始化、重连和页面重新可见时仍应使用 HTTP 快照校准。
-- 本地密码当前以明文保存和比较；部署环境需要严格限制数据库访问，并使用 HTTPS 保护传输过程。
+- 本地账号密码按明文保存。能读取 `users.password` 或其备份的人员可以直接看到密码。部署时应限制数据库、备份和导出的访问权限，避免在日志中记录密码，并使用 HTTPS 保护注册和登录请求。
 
 ## 当前实现边界
 
 - 按当前项目交付约束，前后端业务源码均不保留自动化测试文件；`go test ./...` 在服务端用于全包编译检查，前端使用类型检查、ESLint 和生产构建校验。关键权限、事务、幂等和多实例行为仍应在独立验收环境执行端到端验证。
 - 服务端不执行自动建表、结构迁移或种子数据初始化。
-- `user_devices` 目前是用户级单记录，不是真正的 `(user_id, device_id)` 多设备表；不同客户端上报会互相覆盖。
+- `user_devices` 按 `(user_id, device_id)` 保存设备上报。删除设备记录只清除该记录。
 - WebSocket 采用尽力实时投递：慢连接队列满、服务重启或 Pub/Sub 短暂故障时不会重放，客户端必须用 HTTP 快照和历史消息收敛状态。
 - Redis Pub/Sub 不持久化事件；它解决跨实例广播，不提供消息消费确认。
 - 单条消息回执只有 `read`、`unread`，不会自动生成 `delivered`，也不会同步推进会话级已读游标。
 - 消息支持发送者本人软撤回，但尚不支持硬删除、编辑或真正的视频类型；数据库中的消息状态包含 `normal` 和 `recalled`。
 - 消息搜索使用 MySQL `LIKE`，适合当前数据量，不等同于全文搜索服务。
-- 上传资源保存在本机磁盘，静态文件公开可读，缺少跨实例共享、访问鉴权和内容安全处理。
-- CORS 和 WebSocket Origin 当前均为开发期宽松配置，正式部署前必须按可信域名收紧。
-- `conf/app.ini` 包含本地开发数据库账号和 `dev-secret`，不能直接作为生产配置使用。
+- 附件绑定会话和消息，读取校验成员状态及消息状态。多节点使用共享媒体卷。
+- CORS 和 WebSocket 使用同源或显式允许的 Origin。
+- 生产进程应由部署环境注入 DB 和 JWT 凭据。曾经使用过的仓库默认凭据需在相应环境轮换。
 
 ## 后续扩展方向
 
-- 登录限流、弱密码策略、刷新 token、登出和 token 黑名单
+- 密码策略、刷新 token 和服务端会话撤销
 - 真实外部身份 provider，例如 OAuth、企业微信、内部统一登录
 - Redis Streams、MQ 或独立网关支撑更强的多实例投递确认和消费追踪
 - 对象存储、资源鉴权、缩略图和视频转码
 - 消息全文搜索索引
 - 会话置顶、免打扰、草稿、多端同步
-- 群公告、群邀请、群主转让、管理员权限细化
+- 群公告、群邀请和管理员权限细化
 - APNs、FCM 或厂商离线推送

@@ -24,6 +24,7 @@ package: test
 	mkdir -p "$(PACKAGE_DIR)/conf" "$(PACKAGE_DIR)/static"
 	$(GO_ENV) GOOS=linux GOARCH=$(TARGET_ARCH) CGO_ENABLED=0 go build -o "$(PACKAGE_DIR)/flow-talk-server" .
 	cp -R conf/. "$(PACKAGE_DIR)/conf/"
+	cp -R migrations "$(PACKAGE_DIR)/migrations"
 	tar -czf "$(PACKAGE_ARCHIVE)" -C "$(CURDIR)/dist" "$(PACKAGE_NAME)"
 	@echo "package created: $(PACKAGE_ARCHIVE)"
 

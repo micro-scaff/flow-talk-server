@@ -134,7 +134,13 @@ func (ctl GroupController) UpdateMemberRole(c *gin.Context) {
 	}
 
 	// 只有 owner 可以设置 admin/member，且不能修改 owner 本身。
-	member, err := models.UpdateMemberRole(user.ID, req.ConversationID, req.UserID, req.Role)
+	var member models.ConversationMemberDTO
+	var err error
+	if req.Role == models.MemberRoleOwner {
+		member, err = models.TransferGroupOwner(user.ID, req.ConversationID, req.UserID)
+	} else {
+		member, err = models.UpdateMemberRole(user.ID, req.ConversationID, req.UserID, req.Role)
+	}
 	if err != nil {
 		writeGroupError(c, err)
 		return

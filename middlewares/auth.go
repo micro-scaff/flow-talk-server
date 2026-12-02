@@ -48,6 +48,10 @@ func AuthRequired(cfg models.JWTConfig) gin.HandlerFunc {
 		// 3. token 校验通过后，再从数据库读取用户。
 		// 这样即使用户已经拿到旧 token，只要后台禁用了该用户，下一次请求也会失效。
 		user, err := models.FindUserByID(claims.UserID)
+		if err != nil && !errors.Is(err, models.ErrUserNotFound) {
+			responses.Abort(c, http.StatusServiceUnavailable, "暂时无法校验登录状态")
+			return
+		}
 		if err != nil || user.Status != models.UserStatusEnabled {
 			responses.Abort(c, http.StatusUnauthorized, "未登录或登录已失效")
 			return
@@ -55,6 +59,7 @@ func AuthRequired(cfg models.JWTConfig) gin.HandlerFunc {
 
 		// 4. 把当前用户放入 Gin 上下文，后续 controller 可以通过 CurrentUser 读取。
 		c.Set(currentUserKey, user)
+		c.Set("sessionExpiresAt", claims.ExpiresAt)
 		c.Next()
 	}
 }
@@ -73,14 +78,34 @@ func CurrentUser(c *gin.Context) (models.User, bool) {
 
 // GenerateToken 生成当前服务使用的 HS256 JWT。
 func GenerateToken(user models.User, cfg models.JWTConfig) (string, error) {
+	return generateToken(user, cfg, "", time.Time{})
+}
+
+// GenerateWSTicket 签发仅可用于握手的短时凭据。握手和连接的到期时间分开，
+// 既能缩短 URL 上的凭据暴露窗口，又不必每分钟重建已经认证的连接。
+func GenerateWSTicket(user models.User, cfg models.JWTConfig, sessionExpires time.Time) (string, error) {
+	cfg.TTL = time.Minute
+	return generateToken(user, cfg, "flow-talk-ws", sessionExpires)
+}
+
+func generateToken(user models.User, cfg models.JWTConfig, audience string, sessionExpires time.Time) (string, error) {
 	now := time.Now()
+	expires := now.Add(cfg.TTL)
+	if !sessionExpires.IsZero() {
+		expires = minTime(expires, sessionExpires)
+	}
 	// payload 只放最小身份信息：用户 ID、用户名、签发时间和过期时间。
 	// 完整用户资料仍然以数据库为准，避免 token 内信息过期。
 	payload := jwtPayload{
 		Subject:  strconv.FormatInt(user.ID, 10),
-		Username: user.Username,
+		Username: user.ToDTO().Username,
+		Audience: audience,
 		IssuedAt: now.Unix(),
-		Expires:  now.Add(cfg.TTL).Unix(),
+		Expires:  expires.Unix(),
+	}
+	if !sessionExpires.IsZero() {
+		payload.SessionExpires = sessionExpires.Unix()
+		payload.Username = ""
 	}
 	// header 明确指定 HS256，VerifyToken 也只接受 HS256，避免算法混淆风险。
 	header := jwtHeader{Algorithm: "HS256", Type: "JWT"}
@@ -103,6 +128,14 @@ func GenerateToken(user models.User, cfg models.JWTConfig) (string, error) {
 
 // VerifyToken 校验 token 的结构、签名、算法和过期时间。
 func VerifyToken(token string, secret string) (jwtClaims, error) {
+	return verifyToken(token, secret, "")
+}
+
+func VerifyWSTicket(token string, secret string) (jwtClaims, error) {
+	return verifyToken(token, secret, "flow-talk-ws")
+}
+
+func verifyToken(token string, secret string, audience string) (jwtClaims, error) {
 	// JWT 必须刚好由三段组成：header.payload.signature。
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
@@ -132,6 +165,9 @@ func VerifyToken(token string, secret string) (jwtClaims, error) {
 	if err != nil || json.Unmarshal(payloadJSON, &payload) != nil {
 		return jwtClaims{}, ErrInvalidToken
 	}
+	if payload.Audience != audience {
+		return jwtClaims{}, ErrInvalidToken
+	}
 	if payload.Expires <= time.Now().Unix() {
 		return jwtClaims{}, ErrTokenExpired
 	}
@@ -141,7 +177,11 @@ func VerifyToken(token string, secret string) (jwtClaims, error) {
 	if err != nil || userID <= 0 {
 		return jwtClaims{}, ErrInvalidToken
 	}
-	return jwtClaims{UserID: userID, Username: payload.Username}, nil
+	expiresAt := time.Unix(payload.Expires, 0)
+	if payload.SessionExpires > 0 {
+		expiresAt = time.Unix(payload.SessionExpires, 0)
+	}
+	return jwtClaims{UserID: userID, Username: payload.Username, ExpiresAt: expiresAt}, nil
 }
 
 func bearerToken(header string) string {
@@ -161,10 +201,68 @@ func sign(unsigned string, secret string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+const mediaCookieName = "flow_talk_media"
+
+// SetMediaSession 为 HTML 图片、视频和下载提供只读凭据。这些浏览器原生请求
+// 无法附加 Authorization；Cookie 只发送到媒体路径，也不能作为普通 API 的凭据。
+func SetMediaSession(c *gin.Context, user models.User, cfg models.JWTConfig, expires time.Time) {
+	if expires.IsZero() {
+		expires = time.Now().Add(cfg.TTL)
+	}
+	cfg.TTL = time.Until(expires)
+	token, err := generateToken(user, cfg, "flow-talk-media", expires)
+	if err != nil {
+		return
+	}
+	secure := c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https"
+	http.SetCookie(c.Writer, &http.Cookie{Name: mediaCookieName, Value: token,
+		Path: "/api/static/", Expires: expires, HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode})
+}
+
+// MediaUserID 支持浏览器媒体 Cookie 和脚本客户端的 Bearer 请求。每次重新检查账号状态。
+func MediaUserID(c *gin.Context, cfg models.JWTConfig) int64 {
+	token := bearerToken(c.GetHeader("Authorization"))
+	audience := ""
+	if token == "" {
+		token, _ = c.Cookie(mediaCookieName)
+		audience = "flow-talk-media"
+	}
+	claims, err := verifyToken(token, cfg.Secret, audience)
+	if err != nil {
+		return 0
+	}
+	user, err := models.FindUserByID(claims.UserID)
+	if err != nil || user.Status != models.UserStatusEnabled {
+		return 0
+	}
+	return user.ID
+}
+
+// ClearMediaSession 用在退出登录，立即移除浏览器中对应范围的媒体 Cookie。
+func ClearMediaSession(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{Name: mediaCookieName, Path: "/api/static/",
+		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
+// SessionExpiresAt 返回 HTTP 鉴权保存的原始会话到期时间。
+func SessionExpiresAt(c *gin.Context) time.Time {
+	value, _ := c.Get("sessionExpiresAt")
+	expires, _ := value.(time.Time)
+	return expires
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 type jwtClaims struct {
 	// UserID 是服务端真正信任的身份标识。
-	UserID   int64
-	Username string
+	UserID    int64
+	Username  string
+	ExpiresAt time.Time
 }
 
 type jwtHeader struct {
@@ -179,6 +277,8 @@ type jwtPayload struct {
 	Subject  string `json:"sub"`
 	Username string `json:"username"`
 	// IssuedAt / Expires 分别对应 iat / exp，使用 Unix 秒级时间戳。
-	IssuedAt int64 `json:"iat"`
-	Expires  int64 `json:"exp"`
+	IssuedAt       int64  `json:"iat"`
+	Expires        int64  `json:"exp"`
+	Audience       string `json:"aud,omitempty"`
+	SessionExpires int64  `json:"session_exp,omitempty"`
 }

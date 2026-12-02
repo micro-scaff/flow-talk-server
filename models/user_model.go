@@ -3,6 +3,7 @@ package models
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -82,11 +83,16 @@ type UserDTO struct {
 func (u User) ToDTO() UserDTO {
 	// 数据库模型里有密码等内部字段，对外统一通过 DTO 过滤。
 	// 指针字段通过 stringValue 转成空字符串，方便前端直接消费。
+	username, nickname := u.Username, u.Nickname
+	// 旧 Demo 记录的账号名和昵称由测试令牌生成。统一映射为无敏感信息的展示名。
+	if u.AuthSource == AuthSourceExternal && strings.HasPrefix(stringValue(u.ExternalID), "demo:") {
+		username = "demo-user-" + strconv.FormatInt(u.ID, 10)
+		nickname = username
+	}
 	return UserDTO{
 		ID:         u.ID,
-		ExternalID: stringValue(u.ExternalID),
-		Username:   u.Username,
-		Nickname:   u.Nickname,
+		Username:   username,
+		Nickname:   nickname,
 		AvatarURL:  stringValue(u.AvatarURL),
 		AuthSource: u.AuthSource,
 		Status:     u.Status,
@@ -199,8 +205,9 @@ type UserListOptions struct {
 	// Status 为 nil 时不按状态过滤；非 nil 时精确匹配 users.status。
 	Status *int
 	// Limit 和 Offset 只在 All=false 时生效。
-	Limit  int
-	Offset int
+	Limit    int
+	Offset   int
+	BeforeID int64
 	// All=true 表示显式请求全量列表，适合通讯录初始化等小规模场景。
 	All bool
 }
@@ -208,12 +215,13 @@ type UserListOptions struct {
 // ListUsers 返回用户列表，给 controllers/user_controller.go 的客户端接口使用。
 func ListUsers(options UserListOptions) ([]UserDTO, error) {
 	var users []User
-	query := DB.Model(&User{})
+	// Return references for local avatars instead of reading every Base64 payload into memory.
+	query := DB.Model(&User{}).Select("id, external_id, username, nickname, auth_source, status, CASE WHEN auth_source = 'local' AND avatar_url IS NOT NULL THEN CONCAT('/api/static/user-avatars/', id) ELSE avatar_url END AS avatar_url")
 
 	keyword := strings.TrimSpace(options.Keyword)
 	if keyword != "" {
-		like := "%" + keyword + "%"
-		query = query.Where("username LIKE ? OR nickname LIKE ? OR external_id LIKE ?", like, like, like)
+		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(keyword) + "%"
+		query = query.Where("(external_id IS NULL OR external_id NOT LIKE ?) AND (username LIKE ? ESCAPE '!' OR nickname LIKE ? ESCAPE '!')", "demo:%", like, like)
 	}
 
 	authSource := strings.TrimSpace(options.AuthSource)
@@ -227,6 +235,9 @@ func ListUsers(options UserListOptions) ([]UserDTO, error) {
 
 	// all=true 用于通讯录等场景一次性读取全量用户；否则按 limit/offset 分页读取。
 	// 默认分页可以避免误调用时把用户表一次性全部扫出来；最大 500 是接口层面的保护上限。
+	if options.BeforeID > 0 {
+		query = query.Where("id < ?", options.BeforeID)
+	}
 	if !options.All {
 		limit := options.Limit
 		if limit <= 0 {
@@ -237,7 +248,7 @@ func ListUsers(options UserListOptions) ([]UserDTO, error) {
 		}
 		query = query.Limit(limit)
 
-		if options.Offset > 0 {
+		if options.Offset > 0 && options.BeforeID == 0 {
 			query = query.Offset(options.Offset)
 		}
 	}

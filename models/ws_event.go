@@ -65,6 +65,7 @@ type WSErrorPayload struct {
 // ConversationChangedPayload 告诉客户端需要重新拉取哪个会话以及变化类别。
 // 事件不携带局部快照，避免多实例或连续变更时客户端合并出过期状态。
 type ConversationChangedPayload struct {
+	MessageID      int64  `json:"message_id,omitempty"`
 	ConversationID int64  `json:"conversation_id"`
 	ChangeType     string `json:"change_type"`
 }

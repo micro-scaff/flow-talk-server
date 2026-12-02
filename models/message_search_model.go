@@ -3,6 +3,7 @@ package models
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 )
@@ -15,10 +16,10 @@ const (
 )
 
 // SearchConversationMessages 搜索指定会话内的文本消息。
-func SearchConversationMessages(userID int64, conversationID int64, keyword string, limit int) ([]MessageDTO, error) {
+func SearchConversationMessages(userID int64, conversationID int64, keyword string, limit int, beforeIDs ...int64) ([]MessageDTO, error) {
 	// keyword 为空时直接拒绝，避免一次请求扫完整张消息表。
 	keyword = strings.TrimSpace(keyword)
-	if keyword == "" {
+	if keyword == "" || utf8.RuneCountInString(keyword) > 128 {
 		return nil, ErrValidation
 	}
 	// 会话内搜索必须先校验 membership。
@@ -27,14 +28,14 @@ func SearchConversationMessages(userID int64, conversationID int64, keyword stri
 		return nil, err
 	}
 
-	return searchMessages(DB.Where("conversation_id = ?", conversationID), keyword, limit)
+	return searchMessages(DB.Where("conversation_id = ?", conversationID), keyword, limit, beforeIDs...)
 }
 
 // SearchMyMessages 搜索当前用户参与的所有会话文本消息。
-func SearchMyMessages(userID int64, keyword string, limit int) ([]MessageDTO, error) {
+func SearchMyMessages(userID int64, keyword string, limit int, beforeIDs ...int64) ([]MessageDTO, error) {
 	// 全局搜索也要求 keyword 非空，避免误触发大范围 LIKE 查询。
 	keyword = strings.TrimSpace(keyword)
-	if userID <= 0 || keyword == "" {
+	if userID <= 0 || keyword == "" || utf8.RuneCountInString(keyword) > 128 {
 		return nil, ErrValidation
 	}
 
@@ -43,15 +44,24 @@ func SearchMyMessages(userID int64, keyword string, limit int) ([]MessageDTO, er
 	query := DB.Table("messages").
 		Joins("JOIN conversation_members cm ON cm.conversation_id = messages.conversation_id").
 		Where("cm.user_id = ? AND cm.status = ?", userID, MemberStatusActive)
-	return searchMessages(query, keyword, limit)
+	return searchMessages(query, keyword, limit, beforeIDs...)
 }
 
-func searchMessages(query *gorm.DB, keyword string, limit int) ([]MessageDTO, error) {
+func searchMessages(query *gorm.DB, keyword string, limit int, beforeIDs ...int64) ([]MessageDTO, error) {
 	// query 由上层提前加好权限范围：会话内搜索限制 conversation_id，全局搜索限制 active member。
 	// 这个 helper 只追加消息类型、状态、关键字和分页条件。
 	pageLimit := normalizeSearchLimit(limit)
 	// 参数仍然通过占位符传给 MySQL，不拼接 SQL，避免 LIKE 查询中的注入风险。
-	like := "%" + keyword + "%"
+	// 搜索框按字面匹配。选择显式转义符，避免受 MySQL NO_BACKSLASH_ESCAPES 设置影响。
+	like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(keyword) + "%"
+	if len(beforeIDs) > 0 {
+		if beforeIDs[0] < 0 {
+			return nil, ErrValidation
+		}
+		if beforeIDs[0] > 0 {
+			query = query.Where("messages.id < ?", beforeIDs[0])
+		}
+	}
 
 	var messages []Message
 	err := query.
@@ -59,7 +69,7 @@ func searchMessages(query *gorm.DB, keyword string, limit int) ([]MessageDTO, er
 		Where("messages.message_type = ?", MessageTypeText).
 		Where("messages.status = ?", MessageStatusNormal).
 		// content 是 JSON 字段，文本消息约定 content.text 保存正文。
-		Where("JSON_UNQUOTE(JSON_EXTRACT(messages.content, '$.text')) LIKE ?", like).
+		Where("JSON_UNQUOTE(JSON_EXTRACT(messages.content, '$.text')) LIKE ? ESCAPE '!'", like).
 		Order("messages.id desc").
 		Limit(pageLimit).
 		Find(&messages).Error

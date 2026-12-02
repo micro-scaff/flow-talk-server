@@ -3,6 +3,7 @@ package controllers
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"flow-talk/middlewares"
 	"flow-talk/models"
@@ -57,6 +58,7 @@ func (ctl AuthController) Register(c *gin.Context) {
 		responses.Error(c, http.StatusInternalServerError, "服务器内部错误")
 		return
 	}
+	middlewares.SetMediaSession(c, user, ctl.JWT, time.Time{})
 	responses.Success(c, gin.H{"user": user.ToDTO(), "token": token}, "注册成功")
 }
 
@@ -82,6 +84,7 @@ func (ctl AuthController) Login(c *gin.Context) {
 		responses.Error(c, http.StatusInternalServerError, "服务器内部错误")
 		return
 	}
+	middlewares.SetMediaSession(c, user, ctl.JWT, time.Time{})
 	responses.Success(c, gin.H{"user": user.ToDTO(), "token": token}, "登录成功")
 }
 
@@ -94,7 +97,14 @@ func (ctl AuthController) Me(c *gin.Context) {
 		responses.Error(c, http.StatusUnauthorized, "未登录或登录已失效")
 		return
 	}
+	middlewares.SetMediaSession(c, user, ctl.JWT, middlewares.SessionExpiresAt(c))
 	responses.Success(c, user.ToDTO(), "获取当前用户成功")
+}
+
+// Logout 结束当前浏览器的媒体会话。前端同时清理本地认证状态。
+func (ctl AuthController) Logout(c *gin.Context) {
+	middlewares.ClearMediaSession(c)
+	responses.Success(c, nil, "已退出")
 }
 
 // writeModelError 把 model 层错误转换成稳定的 HTTP 状态码和错误码。

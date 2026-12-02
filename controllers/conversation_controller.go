@@ -30,6 +30,7 @@ type CreateDirectConversationRequest struct {
 // CreateGroupConversationRequest 是创建群聊的请求体。
 // MemberIDs 不需要包含当前用户；model 层会自动把创建者补进成员列表。
 type CreateGroupConversationRequest struct {
+	RequestID string  `json:"request_id"`
 	Title     string  `json:"title" binding:"required"`
 	AvatarURL string  `json:"avatar_url"`
 	MemberIDs []int64 `json:"member_ids"`
@@ -105,7 +106,7 @@ func (ctl ConversationController) CreateGroup(c *gin.Context) {
 		return
 	}
 
-	conversation, err := models.CreateGroupConversation(user.ID, req.Title, req.AvatarURL, req.MemberIDs)
+	conversation, err := models.CreateGroupConversation(user.ID, req.Title, req.AvatarURL, req.MemberIDs, req.RequestID)
 	if err != nil {
 		writeConversationError(c, err)
 		return

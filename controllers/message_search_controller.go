@@ -19,12 +19,14 @@ type SearchConversationMessagesRequest struct {
 	ConversationID int64  `json:"conversation_id" binding:"required"`
 	Keyword        string `json:"keyword" binding:"required"`
 	Limit          int    `json:"limit"`
+	BeforeID       int64  `json:"before_id"`
 }
 
 // SearchMyMessagesRequest 是当前用户全部消息搜索请求。
 type SearchMyMessagesRequest struct {
-	Keyword string `json:"keyword" binding:"required"`
-	Limit   int    `json:"limit"`
+	Keyword  string `json:"keyword" binding:"required"`
+	Limit    int    `json:"limit"`
+	BeforeID int64  `json:"before_id"`
 }
 
 // SearchConversation 搜索指定会话内的文本消息。
@@ -42,7 +44,7 @@ func (ctl MessageSearchController) SearchConversation(c *gin.Context) {
 
 	// keyword 和 limit 都由 model 层做最终校验和归一化。
 	// 会话内搜索必须先确认当前用户仍是 active 成员。
-	messages, err := models.SearchConversationMessages(user.ID, req.ConversationID, req.Keyword, req.Limit)
+	messages, err := models.SearchConversationMessages(user.ID, req.ConversationID, req.Keyword, req.Limit, req.BeforeID)
 	if err != nil {
 		writeSearchError(c, err)
 		return
@@ -64,7 +66,7 @@ func (ctl MessageSearchController) SearchMine(c *gin.Context) {
 	}
 
 	// 全局搜索通过 conversation_members 过滤会话范围，确保不会扫到用户无权访问的消息。
-	messages, err := models.SearchMyMessages(user.ID, req.Keyword, req.Limit)
+	messages, err := models.SearchMyMessages(user.ID, req.Keyword, req.Limit, req.BeforeID)
 	if err != nil {
 		writeSearchError(c, err)
 		return

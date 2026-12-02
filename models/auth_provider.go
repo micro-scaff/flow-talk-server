@@ -1,7 +1,9 @@
 package models
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 )
@@ -35,7 +37,7 @@ type AuthProvider struct {
 }
 
 // DemoTokenVerifier 是本地开发用的外部身份模拟器。
-// 规则：access_token 非空即可通过；token 本身会成为 external_id 的一部分。
+// 规则：access_token 非空即可通过；使用测试令牌的摘要映射身份。
 type DemoTokenVerifier struct{}
 
 func (DemoTokenVerifier) Verify(accessToken string) (ExternalUserProfile, error) {
@@ -46,10 +48,10 @@ func (DemoTokenVerifier) Verify(accessToken string) (ExternalUserProfile, error)
 		return ExternalUserProfile{}, ErrValidation
 	}
 
-	// external_id 加 provider 前缀，避免多个身份源出现相同用户 ID 时互相冲突。
-	externalID := "demo:" + accessToken
-	// username 需要落到 users.username 唯一列，因此把不适合作账号展示的字符替换掉。
-	username := "demo_" + strings.NewReplacer(":", "_", " ", "_", "@", "_").Replace(accessToken)
+	// 使用摘要作为稳定的测试账号标识，避免把客户端输入放入公开账号名或昵称。
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(accessToken)))
+	externalID := "demo-sha256:" + digest
+	username := "demo_" + digest[:32]
 	return ExternalUserProfile{
 		ExternalID: externalID,
 		Username:   username,

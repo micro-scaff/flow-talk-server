@@ -97,6 +97,14 @@ func SyncExternalUser(profile ExternalUserProfile) (User, error) {
 	}
 	if err := DB.Create(&user).Error; err != nil {
 		if isDuplicateKey(err) {
+			// 两个首次换票同时创建同一主体时，读取已提交的账号，而不是报用户名冲突。
+			winner, findErr := FindUserByExternalID(profile.ExternalID)
+			if findErr == nil {
+				return winner, nil
+			}
+			if !errors.Is(findErr, ErrUserNotFound) {
+				return User{}, findErr
+			}
 			return User{}, ErrUsernameTaken
 		}
 		return User{}, fmt.Errorf("创建外部用户失败: %w", err)
@@ -114,6 +122,18 @@ func LoginExternalUser(provider string, accessToken string) (User, error) {
 	profile, err := verifier.Verify(accessToken)
 	if err != nil {
 		return User{}, err
+	}
+	// 兼容此前创建的演示账号。该查询只在控制器已允许 Demo 的本地环境执行。
+	if strings.TrimSpace(provider) == "demo" {
+		legacyID := "demo:" + strings.TrimSpace(accessToken)
+		if legacy, legacyErr := FindUserByExternalID(legacyID); legacyErr == nil {
+			if legacy.Status != UserStatusEnabled {
+				return User{}, ErrUserDisabled
+			}
+			return legacy, nil
+		} else if !errors.Is(legacyErr, ErrUserNotFound) {
+			return User{}, legacyErr
+		}
 	}
 	user, err := SyncExternalUser(profile)
 	if err != nil {

@@ -431,6 +431,15 @@
               "type": "string",
               "example": "external"
             }
+          },
+          {
+            "name": "before_id",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "按用户 ID 降序继续分页"
           }
         ],
         "responses": {
@@ -471,6 +480,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "400": {
+            "description": "分页或筛选参数无效"
           }
         }
       }
@@ -481,16 +493,16 @@
           "WebSocket"
         ],
         "summary": "建立 WebSocket 连接",
-        "description": "地址格式：GET /api/ws?token={jwt}&device_id={device_id}。事件格式统一为 {type, request_id, payload}，支持 ping、message.send、message.ack、message.deliver、presence.changed、conversation.unread.changed、conversation.changed、error。客户端每 25-30 秒发送 ping，服务端 75 秒没有收到事件会回收连接。聊天页面发送消息应优先使用 message.send，不要同时调用 HTTP 发送接口。收到 conversation.unread.changed 后必须用服务端 unread_count 替换本地数量，不要自行 +1/-1；收到 conversation.changed 后重新获取会话列表，并在目标会话已打开时重新获取详情。登录初始化和 WebSocket 重连后应重新获取会话与 presence HTTP 快照。",
+        "description": "WS 连接使用 60 秒内有效的握手票据。连接有效期遵循原登录会话。",
         "parameters": [
           {
-            "name": "token",
+            "name": "ticket",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string"
             },
-            "description": "JWT token"
+            "description": "由 POST /api/ws/ticket 返回的短时票据"
           },
           {
             "name": "device_id",
@@ -700,7 +712,18 @@
           "500": {
             "$ref": "#/components/responses/InternalError"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "删除指定的上报记录。旧客户端省略时删除当前账号的全部上报记录。"
+          }
+        ]
       }
     },
     "/api/messages/search": {
@@ -882,7 +905,7 @@
           "资源"
         ],
         "summary": "上传图片或视频资源",
-        "description": "需要登录。图片保存到 static/images/{user_id}/{timestamp}.{ext}，视频保存到 static/videos/{user_id}/{timestamp}.{ext}。",
+        "description": "按用途上传头像或聊天附件。仅聊天附件需要 conversation_id，且只有当前会话成员可上传。",
         "requestBody": {
           "required": true,
           "content": {
@@ -891,7 +914,8 @@
                 "type": "object",
                 "required": [
                   "file",
-                  "type"
+                  "type",
+                  "purpose"
                 ],
                 "properties": {
                   "file": {
@@ -906,6 +930,18 @@
                       "video"
                     ],
                     "description": "资源类型"
+                  },
+                  "purpose": {
+                    "type": "string",
+                    "enum": [
+                      "avatar",
+                      "attachment"
+                    ]
+                  },
+                  "conversation_id": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1
                   }
                 }
               }
@@ -944,6 +980,15 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "413": {
+            "description": "上传请求体过大"
+          },
+          "429": {
+            "description": "上传请求过于频繁"
+          },
+          "507": {
+            "description": "账号媒体配额已耗尽"
           }
         }
       }
@@ -1154,6 +1199,15 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "401": {
+            "description": "未登录"
+          },
+          "403": {
+            "description": "当前群聊角色没有权限"
+          },
+          "404": {
+            "description": "会话不存在"
           }
         },
         "requestBody": {
@@ -1279,9 +1333,18 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "401": {
+            "description": "未登录"
+          },
+          "403": {
+            "description": "当前群聊角色没有权限"
+          },
+          "404": {
+            "description": "会话不存在"
           }
         },
-        "description": "通过请求体传入会话 ID、成员用户 ID 和新角色。",
+        "description": "群主设置普通成员或管理员，或指定 owner 以原子方式转让群主。原群主成为普通成员。",
         "operationId": "updateMemberRole"
       }
     },
@@ -1341,6 +1404,9 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "409": {
+            "description": "相同请求键对应了不同消息"
           }
         }
       }
@@ -1794,6 +1860,128 @@
         "description": "通过请求体传入用户 ID，获取单个用户在线状态。",
         "operationId": "getUserPresence"
       }
+    },
+    "/api/ws/ticket": {
+      "post": {
+        "tags": [
+          "认证"
+        ],
+        "summary": "换取 WebSocket 握手票据",
+        "responses": {
+          "200": {
+            "description": "返回 data.ticket"
+          },
+          "401": {
+            "description": "未登录"
+          },
+          "503": {
+            "description": "暂时无法校验登录状态"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/auth/providers": {
+      "get": {
+        "tags": [
+          "认证"
+        ],
+        "summary": "获取可用的外部身份提供方",
+        "responses": {
+          "200": {
+            "description": "返回 data.demo 和 data.user_center"
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": [
+          "认证"
+        ],
+        "summary": "清除浏览器媒体会话",
+        "responses": {
+          "200": {
+            "description": "已退出"
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/static/{resourcePath}": {
+      "get": {
+        "tags": [
+          "资源"
+        ],
+        "summary": "读取受控媒体资源",
+        "responses": {
+          "200": {
+            "description": "媒体资源"
+          },
+          "206": {
+            "description": "部分媒体资源"
+          },
+          "404": {
+            "description": "资源不存在或不可访问"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "parameters": [
+          {
+            "name": "resourcePath",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "上传结果中 /api/static/ 之后的媒体路径"
+          }
+        ]
+      },
+      "head": {
+        "tags": [
+          "资源"
+        ],
+        "summary": "读取受控媒体资源",
+        "responses": {
+          "200": {
+            "description": "媒体资源"
+          },
+          "206": {
+            "description": "部分媒体资源"
+          },
+          "404": {
+            "description": "资源不存在或不可访问"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "parameters": [
+          {
+            "name": "resourcePath",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "上传结果中 /api/static/ 之后的媒体路径"
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -2000,11 +2188,6 @@
             "description": "用户内部 ID",
             "example": 1
           },
-          "external_id": {
-            "type": "string",
-            "description": "外部系统用户 ID，本地注册用户通常为空",
-            "example": ""
-          },
           "username": {
             "type": "string",
             "description": "登录账号",
@@ -2137,6 +2320,11 @@
               2,
               3
             ]
+          },
+          "request_id": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "一次建群操作的幂等请求键"
           }
         }
       },
@@ -2381,6 +2569,16 @@
             "format": "int64",
             "example": 1001,
             "description": "最后已读消息 ID"
+          },
+          "receipt_message_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            },
+            "description": "本次已实际呈现并需要写入已读回执的消息"
           }
         }
       },
@@ -2448,6 +2646,14 @@
           "has_more": {
             "type": "boolean",
             "example": true
+          },
+          "unavailable_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "本次请求所提供的已不可见消息 ID"
           }
         }
       },
@@ -2634,8 +2840,15 @@
           "updated_at": {
             "type": "string",
             "example": "2026-06-29T12:00:00+08:00"
+          },
+          "device_id": {
+            "type": "string",
+            "description": "用户范围内的设备标识"
           }
-        }
+        },
+        "required": [
+          "device_id"
+        ]
       },
       "AddMembersRequest": {
         "type": "object",
@@ -2898,6 +3111,21 @@
             "default": 20,
             "maximum": 100,
             "example": 20
+          },
+          "around_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "搜索定位的目标消息，与 before_id 互斥"
+          },
+          "known_ids": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "当前缓存的消息 ID，服务端返回其中已不可见的消息"
           }
         }
       },
@@ -2925,6 +3153,12 @@
             "default": 20,
             "maximum": 100,
             "example": 20
+          },
+          "before_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "继续读取 ID 小于该值的结果"
           }
         }
       },
@@ -2945,6 +3179,12 @@
             "default": 20,
             "maximum": 100,
             "example": 20
+          },
+          "before_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "继续读取 ID 小于该值的结果"
           }
         }
       },

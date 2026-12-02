@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"flow-talk/models"
 	"flow-talk/responses"
@@ -70,7 +71,7 @@ func (ctl DeviceController) Delete(c *gin.Context) {
 		return
 	}
 
-	if err := models.DeleteUserDevice(user.ID); err != nil {
+	if err := models.DeleteUserDevice(user.ID, strings.TrimSpace(c.Query("device_id"))); err != nil {
 		writeDeviceError(c, err)
 		return
 	}

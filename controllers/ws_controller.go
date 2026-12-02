@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -10,6 +11,7 @@ import (
 
 	"flow-talk/middlewares"
 	"flow-talk/models"
+	"flow-talk/responses"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -31,68 +33,84 @@ type WSController struct {
 	Bus              models.RealtimeBus
 	PresenceTracker  models.PresenceTracker
 	PresenceProvider models.PresenceProvider
+	AllowedOrigins   []string
+	AllowLegacyToken bool
 }
 
-var wsUpgrader = websocket.Upgrader{
-	// 当前项目暂未做浏览器来源白名单；生产环境应按前端域名收紧。
-	CheckOrigin: func(r *http.Request) bool { return true },
+// Ticket 使用已完成 HTTP 鉴权的会话换取 WS 握手凭据。
+func (ctl WSController) Ticket(c *gin.Context) {
+	user, ok := currentUserOrUnauthorized(c)
+	if !ok {
+		return
+	}
+	ticket, err := middlewares.GenerateWSTicket(user, ctl.JWT, middlewares.SessionExpiresAt(c))
+	if err != nil {
+		responses.Error(c, http.StatusInternalServerError, "无法生成连接凭据")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	responses.Success(c, gin.H{"ticket": ticket}, "获取连接凭据成功")
 }
 
-// Connect 处理 GET /api/ws?token={jwt}&device_id={device_id}。
-// WebSocket 无法稳定携带 Authorization 头，所以这里直接解析 query token。
+// Connect 在 HTTP 握手阶段验证临时凭据和来源，再进入连接读写循环。
 func (ctl WSController) Connect(c *gin.Context) {
 	// WebSocket 建连先鉴权再升级协议。
 	// 一旦 Upgrade 成功，后续响应就不再是普通 HTTP JSON，所以失败必须发生在 Upgrade 前。
-	user, ok := ctl.userFromQueryToken(c)
+	user, expiresAt, ok := ctl.userFromQueryToken(c)
 	if !ok {
 		return
 	}
 
-	socket, err := wsUpgrader.Upgrade(c.Writer, c.Request, nil)
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+		return middlewares.OriginAllowed(r, ctl.AllowedOrigins)
+	}}
+	socket, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
 
+	stopClosing := context.AfterFunc(c.Request.Context(), func() { _ = socket.Close() })
+	defer stopClosing()
 	wsConn := models.NewWSConnection(user.ID, strings.TrimSpace(c.Query("device_id")))
-	ctl.Hub.Add(wsConn)
+	if !ctl.Hub.Add(wsConn) {
+		_ = socket.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "连接数已达上限"), time.Now().Add(wsWriteWait))
+		_ = socket.Close()
+		return
+	}
 	if err := ctl.presenceTracker().AddConnection(wsConn); err != nil {
 		log.Printf("记录 WebSocket 上线状态失败: user_id=%d err=%v", user.ID, err)
 	}
 	// 设备表属于 v5 能力；这里忽略“不存在设备”的错误，让纯 WebSocket 调试不被设备上报流程阻塞。
-	_ = models.TouchUserDevice(user.ID)
+	_ = models.TouchUserDevice(user.ID, wsConn.DeviceID)
 	ctl.publishCurrentPresence(user.ID)
 
 	// 写循环独立 goroutine，从 wsConn.Send 队列取消息写回客户端。
 	// 读循环留在当前请求 goroutine 中，直到连接断开后触发 defer 清理。
-	go ctl.writeLoop(socket, wsConn)
-	ctl.readLoop(user, socket, wsConn)
+	go ctl.writeLoop(socket, wsConn, expiresAt)
+	ctl.readLoop(user, socket, wsConn, expiresAt)
 }
 
-func (ctl WSController) userFromQueryToken(c *gin.Context) (models.User, bool) {
-	// WebSocket 客户端不一定方便设置 Authorization header。
-	// v4 约定 token 放在 query 中：/api/ws?token={jwt}&device_id={device_id}。
-	token := strings.TrimSpace(c.Query("token"))
-	if token == "" {
-		c.AbortWithStatus(http.StatusUnauthorized)
-		return models.User{}, false
+func (ctl WSController) userFromQueryToken(c *gin.Context) (models.User, time.Time, bool) {
+	ticket := strings.TrimSpace(c.Query("ticket"))
+	claims, err := middlewares.VerifyWSTicket(ticket, ctl.JWT.Secret)
+	if ticket == "" && ctl.AllowLegacyToken {
+		claims, err = middlewares.VerifyToken(strings.TrimSpace(c.Query("token")), ctl.JWT.Secret)
 	}
-
-	claims, err := middlewares.VerifyToken(token, ctl.JWT.Secret)
 	if err != nil {
 		c.AbortWithStatus(http.StatusUnauthorized)
-		return models.User{}, false
+		return models.User{}, time.Time{}, false
 	}
 
-	// token 只证明曾经登录过；建连时仍要查库确认用户没有被禁用。
 	user, err := models.FindUserByID(claims.UserID)
 	if err != nil || user.Status != models.UserStatusEnabled {
 		c.AbortWithStatus(http.StatusUnauthorized)
-		return models.User{}, false
+		return models.User{}, time.Time{}, false
 	}
-	return user, true
+	return user, claims.ExpiresAt, true
 }
 
-func (ctl WSController) readLoop(user models.User, socket *websocket.Conn, wsConn *models.WSConnection) {
+func (ctl WSController) readLoop(user models.User, socket *websocket.Conn, wsConn *models.WSConnection, expiresAt time.Time) {
 	defer func() {
 		// 任何读错误、客户端断开或服务端关闭都会走这里，确保 Hub 不保留脏连接。
 		ctl.Hub.Remove(wsConn.UserID, wsConn.ID)
@@ -105,7 +123,7 @@ func (ctl WSController) readLoop(user models.User, socket *websocket.Conn, wsCon
 
 	// 限制单个 JSON 事件大小，避免恶意客户端通过超大帧占用内存。
 	socket.SetReadLimit(wsReadLimit)
-	if err := socket.SetReadDeadline(time.Now().Add(wsReadTimeout)); err != nil {
+	if err := socket.SetReadDeadline(wsReadDeadline(expiresAt)); err != nil {
 		return
 	}
 	for {
@@ -113,34 +131,68 @@ func (ctl WSController) readLoop(user models.User, socket *websocket.Conn, wsCon
 		if err != nil {
 			return
 		}
-		if err := socket.SetReadDeadline(time.Now().Add(wsReadTimeout)); err != nil {
+		if err := socket.SetReadDeadline(wsReadDeadline(expiresAt)); err != nil {
 			return
 		}
 
+		if !time.Now().Before(expiresAt) {
+			return
+		}
 		ctl.Hub.Touch(wsConn.UserID, wsConn.ID)
-		_ = ctl.presenceTracker().TouchConnection(wsConn)
-		// 心跳或任意事件都可以视为设备活跃，用来支撑 v5 最近在线时间。
-		_ = models.TouchUserDevice(wsConn.UserID)
 
 		var event models.WSEvent
 		if err := json.Unmarshal(payload, &event); err != nil {
 			wsConn.SendEvent(models.NewWSErrorEvent("", "无效事件格式"))
 			continue
 		}
+		// 把设备和 Redis 写入限定在心跳上，常规消息不会放大为额外的活跃写入。
+		if event.Type == models.WSEventPing {
+			_ = ctl.presenceTracker().TouchConnection(wsConn)
+			_ = models.TouchUserDevice(wsConn.UserID, wsConn.DeviceID)
+		}
+		if event.Type == models.WSEventMessageSend && !wsUserEnabled(user.ID) {
+			return
+		}
 		ctl.handleEvent(user, event, wsConn)
 	}
 }
 
-func (ctl WSController) writeLoop(socket *websocket.Conn, wsConn *models.WSConnection) {
-	// 写失败时主动关闭 socket，让阻塞中的 ReadMessage 立即返回并执行统一下线清理。
+func wsReadDeadline(expiresAt time.Time) time.Time {
+	deadline := time.Now().Add(wsReadTimeout)
+	if expiresAt.Before(deadline) {
+		return expiresAt
+	}
+	return deadline
+}
+
+func wsUserEnabled(userID int64) bool {
+	user, err := models.FindUserByID(userID)
+	return err == nil && user.Status == models.UserStatusEnabled
+}
+
+func (ctl WSController) writeLoop(socket *websocket.Conn, wsConn *models.WSConnection, expiresAt time.Time) {
+	// 主动复查空闲连接，禁用账号后即使客户端不再发消息也会被移出 Hub。
 	defer func() { _ = socket.Close() }()
-	for payload := range wsConn.Send {
-		// 每次写入都设置 deadline，防止客户端网络异常时 WriteMessage 永久阻塞。
-		if err := socket.SetWriteDeadline(time.Now().Add(wsWriteWait)); err != nil {
+	statusTick := time.NewTicker(15 * time.Second)
+	defer statusTick.Stop()
+	for {
+		select {
+		case <-wsConn.Done:
 			return
-		}
-		if err := socket.WriteMessage(websocket.TextMessage, payload); err != nil {
-			return
+		case <-statusTick.C:
+			if !wsUserEnabled(wsConn.UserID) {
+				return
+			}
+		case payload, ok := <-wsConn.Send:
+			if !ok || !time.Now().Before(expiresAt) {
+				return
+			}
+			if err := socket.SetWriteDeadline(time.Now().Add(wsWriteWait)); err != nil {
+				return
+			}
+			if err := socket.WriteMessage(websocket.TextMessage, payload); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -184,12 +236,12 @@ func (ctl WSController) handleMessageSend(user models.User, event models.WSEvent
 	// 只投递 active 成员；已退出或被移除成员不会收到实时消息。
 	memberIDs, err := models.ListActiveConversationMemberIDs(message.ConversationID)
 	if err != nil {
-		wsConn.SendEvent(models.NewWSErrorEvent(event.RequestID, "消息已保存，实时投递失败"))
+		log.Printf("消息已确认入库但实时通知失败: message_id=%d err=%v", message.ID, err)
 		return
 	}
 
 	if err := publishCreatedMessageUpdates(ctl.Bus, ctl.Hub, memberIDs, message); err != nil {
-		wsConn.SendEvent(models.NewWSErrorEvent(event.RequestID, "消息已保存，实时投递失败"))
+		log.Printf("消息已确认入库但实时通知失败: message_id=%d err=%v", message.ID, err)
 		return
 	}
 }
@@ -263,7 +315,12 @@ func publishMessageDeliver(bus models.RealtimeBus, hub *models.WSHub, event mode
 		DeliverMessageToLocalHub(hub, event)
 		return nil
 	}
-	return bus.PublishMessageDeliver(event)
+	// Redis 暂不可用时尽力投递本节点，跨节点通过后续快照校准。
+	if err := bus.PublishMessageDeliver(event); err != nil {
+		DeliverMessageToLocalHub(hub, event)
+		return err
+	}
+	return nil
 }
 
 func publishPresenceChanged(bus models.RealtimeBus, hub *models.WSHub, event models.PresenceChangedEvent) error {
@@ -293,25 +350,16 @@ func publishConversationChanged(bus models.RealtimeBus, hub *models.WSHub, event
 // publishCreatedMessageUpdates 先投递消息，再给每个接收者发送其权威未读状态。
 // 发送者会收到 message.deliver 用于多端同步，但自己发送的消息不会增加未读数。
 func publishCreatedMessageUpdates(bus models.RealtimeBus, hub *models.WSHub, memberIDs []int64, message models.MessageDTO) error {
-	if err := publishMessageDeliver(bus, hub, models.MessageDeliverEvent{UserIDs: memberIDs, Message: message}); err != nil {
-		return err
+	failures := publishMessageDeliver(bus, hub, models.MessageDeliverEvent{UserIDs: memberIDs, Message: message})
+	// 一次批量查询得到所有接收者的快照。某个成员已退出或某次发布失败时继续处理其他成员。
+	states, err := models.GetConversationUnreadStates(message.ConversationID, memberIDs, message.SenderID)
+	if err != nil {
+		return errors.Join(failures, err)
 	}
-	for _, userID := range memberIDs {
-		if userID == message.SenderID {
-			continue
-		}
-		state, err := models.GetConversationUnreadState(userID, message.ConversationID)
-		if err != nil {
-			return err
-		}
-		if err := publishConversationUnreadChanged(bus, hub, models.ConversationUnreadChangedEvent{
-			UserID: userID,
-			State:  state,
-		}); err != nil {
-			return err
-		}
+	for _, state := range states {
+		failures = errors.Join(failures, publishConversationUnreadChanged(bus, hub, state))
 	}
-	return nil
+	return failures
 }
 
 func wsMessageForError(err error) string {
@@ -323,6 +371,8 @@ func wsMessageForError(err error) string {
 		errors.Is(err, models.ErrInvalidMessageType),
 		errors.Is(err, models.ErrInvalidMessageContent):
 		return "参数校验失败"
+	case errors.Is(err, models.ErrMessageIdempotencyConflict):
+		return models.ErrMessageIdempotencyConflict.Error()
 	case errors.Is(err, models.ErrMessageForbidden),
 		errors.Is(err, models.ErrConversationForbidden):
 		return "无权操作该消息"

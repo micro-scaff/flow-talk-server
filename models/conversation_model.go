@@ -1,8 +1,11 @@
 package models
 
 import (
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -66,12 +70,15 @@ var (
 
 // Conversation 映射 conversations 表，统一承载单聊和群聊。
 type Conversation struct {
-	ID            int64      `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
-	Type          string     `gorm:"column:type" json:"type"`
-	DirectKey     *string    `gorm:"column:direct_key" json:"direct_key,omitempty"`
-	Title         *string    `gorm:"column:title" json:"title,omitempty"`
-	AvatarURL     *string    `gorm:"column:avatar_url" json:"avatar_url,omitempty"`
-	OwnerID       *int64     `gorm:"column:owner_id" json:"owner_id,omitempty"`
+	ID        int64   `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	Type      string  `gorm:"column:type" json:"type"`
+	DirectKey *string `gorm:"column:direct_key" json:"direct_key,omitempty"`
+	Title     *string `gorm:"column:title" json:"title,omitempty"`
+	AvatarURL *string `gorm:"column:avatar_url" json:"avatar_url,omitempty"`
+	OwnerID   *int64  `gorm:"column:owner_id" json:"owner_id,omitempty"`
+	// StateRevision 随消息和已读变更递增，撤回导致摘要回退时版本仍向前推进。
+	StateRevision int64      `gorm:"column:state_revision" json:"-"`
+	CreationKey   *string    `gorm:"column:creation_key" json:"-"`
 	LastMessageID *int64     `gorm:"column:last_message_id" json:"last_message_id,omitempty"`
 	LastMessageAt *time.Time `gorm:"column:last_message_at" json:"last_message_at,omitempty"`
 	CreatedAt     time.Time  `gorm:"column:created_at" json:"created_at"`
@@ -131,7 +138,7 @@ type ConversationListItemDTO struct {
 }
 
 // ConversationUnreadStateDTO 是服务端下发给当前用户的权威会话未读状态。
-// Revision 由只增不减的最后消息 ID 与已读游标共同计算，无需额外冗余计数列。
+// Revision 记录会话事务提交顺序，可安全舍弃乱序到达的未读通知。
 type ConversationUnreadStateDTO struct {
 	ConversationID    int64  `json:"conversation_id"`
 	UnreadCount       int64  `json:"unread_count"`
@@ -235,16 +242,34 @@ func createDirectConversation(userID int64, targetUserID int64, directKey string
 }
 
 // CreateGroupConversation 创建群聊并写入群成员。
-func CreateGroupConversation(ownerID int64, title string, avatarURL string, memberIDs []int64) (ConversationDTO, error) {
+func CreateGroupConversation(ownerID int64, title string, avatarURL string, memberIDs []int64, requestIDs ...string) (ConversationDTO, error) {
 	// controller 只做 binding；业务层仍要 trim，避免只传空格的群名进入数据库。
 	title = strings.TrimSpace(title)
 	avatarURL = strings.TrimSpace(avatarURL)
 	if ownerID <= 0 || title == "" ||
 		utf8.RuneCountInString(title) > maxGroupTitleRunes ||
-		utf8.RuneCountInString(avatarURL) > maxGroupAvatarURLRunes {
+		utf8.RuneCountInString(avatarURL) > maxGroupAvatarURLRunes || (avatarURL != "" && !ValidateResourceReference(avatarURL)) {
 		return ConversationDTO{}, ErrValidation
 	}
 
+	// 由创建人和客户端请求 ID 派生永久键，后续转让群主也不会改变幂等范围。
+	var creationKey *string
+	if len(requestIDs) > 0 && requestIDs[0] != "" {
+		requestID := strings.TrimSpace(requestIDs[0])
+		if requestID == "" || len(requestID) > 128 {
+			return ConversationDTO{}, ErrValidation
+		}
+		key := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%s", ownerID, requestID))))
+		creationKey = &key
+		if previous, err := findGroupByCreationKey(key, ownerID); err == nil {
+			return previous, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return ConversationDTO{}, err
+		}
+	}
+	if slices.ContainsFunc(memberIDs, func(id int64) bool { return id <= 0 }) {
+		return ConversationDTO{}, ErrInvalidMember
+	}
 	// 当前用户必须成为群成员；调用方传入重复成员时在这里统一去重。
 	allMemberIDs := buildGroupMemberIDs(ownerID, memberIDs)
 	if err := ensureUsersExist(allMemberIDs); err != nil {
@@ -253,12 +278,16 @@ func CreateGroupConversation(ownerID int64, title string, avatarURL string, memb
 
 	ownerIDValue := ownerID
 	conversation := Conversation{
-		Type:      ConversationTypeGroup,
-		Title:     optionalString(title),
-		AvatarURL: optionalString(avatarURL),
-		OwnerID:   &ownerIDValue,
+		Type:        ConversationTypeGroup,
+		Title:       optionalString(title),
+		AvatarURL:   optionalString(avatarURL),
+		OwnerID:     &ownerIDValue,
+		CreationKey: creationKey,
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := validateGroupAvatar(tx, ownerID, avatarURL, ""); err != nil {
+			return err
+		}
 		if err := tx.Create(&conversation).Error; err != nil {
 			return err
 		}
@@ -266,6 +295,10 @@ func CreateGroupConversation(ownerID int64, title string, avatarURL string, memb
 		return tx.Create(&members).Error
 	})
 	if err != nil {
+		if creationKey != nil && isDuplicateKey(err) {
+			// 唯一键冲突后离开原事务再读取，避免在旧快照中找不到已提交的群。
+			return findGroupByCreationKey(*creationKey, ownerID)
+		}
 		return ConversationDTO{}, fmt.Errorf("创建群聊失败: %w", err)
 	}
 
@@ -274,16 +307,41 @@ func CreateGroupConversation(ownerID int64, title string, avatarURL string, memb
 	return dto, nil
 }
 
+func findGroupByCreationKey(key string, userID int64) (ConversationDTO, error) {
+	var conversation Conversation
+	if err := DB.Where("creation_key = ?", key).First(&conversation).Error; err != nil {
+		return ConversationDTO{}, err
+	}
+	detail, err := GetConversationDetail(userID, conversation.ID)
+	if err != nil {
+		return ConversationDTO{}, err
+	}
+	result := conversation.ToDTO()
+	result.MemberCount = detail.MemberCount
+	return result, nil
+}
+
 // ListConversations 查询当前用户 active 会话列表。
 func ListConversations(userID int64) ([]ConversationListItemDTO, error) {
 	if userID <= 0 {
 		return nil, ErrInvalidMember
 	}
+	var result []ConversationListItemDTO
+	// 同一个只读快照同时提供摘要、游标与计数，避免跨 SQL 拼出从未存在的状态。
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		result, err = listConversations(tx, userID)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return result, err
+}
+
+func listConversations(db *gorm.DB, userID int64) ([]ConversationListItemDTO, error) {
 	// 基础会话、最后消息和未读数分别批量查询，查询次数不会随会话数量增长。
 	// 这里避免在循环中逐个查消息和 COUNT，联系人较多时仍保持稳定的数据库往返次数。
 	var rows []conversationListRow
-	err := DB.Table("conversation_members AS cm").
-		Select(`c.id, c.type, c.direct_key, c.title, c.avatar_url, c.owner_id, c.last_message_id, c.last_message_at, cm.last_read_message_id,
+	err := db.Table("conversation_members AS cm").
+		Select(`c.id, c.type, c.direct_key, c.title, c.avatar_url, c.owner_id, c.last_message_id, c.last_message_at, c.state_revision, cm.last_read_message_id,
 			(SELECT COUNT(*) FROM conversation_members cm2 WHERE cm2.conversation_id = c.id AND cm2.status = ?) AS member_count`, MemberStatusActive).
 		Joins("JOIN conversations c ON c.id = cm.conversation_id").
 		Where("cm.user_id = ? AND cm.status = ?", userID, MemberStatusActive).
@@ -293,11 +351,11 @@ func ListConversations(userID int64) ([]ConversationListItemDTO, error) {
 		return nil, fmt.Errorf("查询会话列表失败: %w", err)
 	}
 
-	lastMessages, err := loadConversationListLastMessages(rows)
+	lastMessages, err := loadConversationListLastMessages(db, rows)
 	if err != nil {
 		return nil, err
 	}
-	unreadCounts, err := loadConversationUnreadCounts(userID, rows)
+	unreadCounts, err := loadConversationUnreadCounts(db, userID, rows)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +447,7 @@ func EnsureGroupConversation(conversationID int64) (Conversation, error) {
 
 // AddGroupMembers 添加群成员，包含“已退出/被移除成员重新激活”的逻辑。
 func AddGroupMembers(operatorID int64, conversationID int64, userIDs []int64) ([]ConversationMemberDTO, error) {
-	if len(userIDs) == 0 {
+	if len(userIDs) == 0 || slices.ContainsFunc(userIDs, func(id int64) bool { return id <= 0 }) {
 		return nil, ErrInvalidMember
 	}
 	// 去掉重复和非法 ID，保证数据库写入顺序稳定，也避免重复返回同一个成员。
@@ -438,6 +496,9 @@ func AddGroupMembers(operatorID int64, conversationID int64, userIDs []int64) ([
 						}
 						return err
 					}
+					if err := recordConversationAudit(tx, conversationID, operatorID, userID, "member_added"); err != nil {
+						return err
+					}
 					members = append(members, member)
 					continue
 				}
@@ -451,6 +512,9 @@ func AddGroupMembers(operatorID int64, conversationID int64, userIDs []int64) ([
 						"status":    MemberStatusActive,
 						"joined_at": time.Now(),
 					}).Error; err != nil {
+						return err
+					}
+					if err := recordConversationAudit(tx, conversationID, operatorID, userID, "member_rejoined"); err != nil {
 						return err
 					}
 					member.Role = MemberRoleMember
@@ -501,7 +565,10 @@ func RemoveGroupMember(operatorID int64, conversationID int64, targetUserID int6
 		if !CanManageGroupMember(operator, target) {
 			return ErrPermissionDenied
 		}
-		return tx.Model(&target).Update("status", MemberStatusRemoved).Error
+		if err := tx.Model(&target).Update("status", MemberStatusRemoved).Error; err != nil {
+			return err
+		}
+		return recordConversationAudit(tx, conversationID, operatorID, targetUserID, "member_removed")
 	})
 	if err != nil {
 		return fmt.Errorf("移除群成员失败: %w", err)
@@ -524,7 +591,10 @@ func LeaveGroup(userID int64, conversationID int64) error {
 			return ErrOwnerCannotLeave
 		}
 		// 主动退出和被管理员移除区分不同状态，便于后续审计或展示不同提示。
-		return tx.Model(&member).Update("status", MemberStatusLeft).Error
+		if err := tx.Model(&member).Update("status", MemberStatusLeft).Error; err != nil {
+			return err
+		}
+		return recordConversationAudit(tx, conversationID, userID, userID, "member_left")
 	})
 	if err != nil {
 		return fmt.Errorf("退出群聊失败: %w", err)
@@ -534,6 +604,62 @@ func LeaveGroup(userID int64, conversationID int64) error {
 
 // UpdateMemberRole 更新群成员角色。
 // 当前只允许群主把普通成员提升为管理员，或把管理员降为普通成员。
+// TransferGroupOwner 同时修改会话和双方角色。旧群主留在群中成为普通成员，
+// 可以随后走已有的退出流程。会话锁保证两个同时提交的转让只能有一个成功。
+func TransferGroupOwner(operatorID, conversationID, targetUserID int64) (ConversationMemberDTO, error) {
+	if operatorID == targetUserID || targetUserID <= 0 {
+		return ConversationMemberDTO{}, ErrInvalidMember
+	}
+	var target ConversationMember
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		group, err := ensureGroupConversationWithDB(tx, conversationID)
+		if err != nil {
+			return err
+		}
+		operator, err := ensureActiveMemberWithConversationDB(tx, operatorID, conversationID)
+		if err != nil {
+			return err
+		}
+		if operator.Role != MemberRoleOwner || int64Value(group.OwnerID) != operatorID {
+			return ErrPermissionDenied
+		}
+		target, err = ensureActiveMemberWithConversationDB(tx, targetUserID, conversationID)
+		if err != nil {
+			return err
+		}
+		var enabledCount int64
+		if err := tx.Model(&User{}).Where("id = ? AND status = ?", targetUserID, UserStatusEnabled).Count(&enabledCount).Error; err != nil {
+			return err
+		}
+		if enabledCount != 1 || target.Role == MemberRoleOwner {
+			return ErrInvalidMember
+		}
+		if err := tx.Model(&operator).Update("role", MemberRoleMember).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&target).Update("role", MemberRoleOwner).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&group).Update("owner_id", targetUserID).Error; err != nil {
+			return err
+		}
+		target.Role = MemberRoleOwner
+		return recordConversationAudit(tx, conversationID, operatorID, targetUserID, "owner_transferred")
+	})
+	if err != nil {
+		return ConversationMemberDTO{}, err
+	}
+	return target.ToDTO(), nil
+}
+
+// recordConversationAudit 与业务写入共用事务，只记录操作对象及类别，避免复制敏感正文。
+func recordConversationAudit(tx *gorm.DB, conversationID, actorID, targetID int64, action string) error {
+	return tx.Table("conversation_audit").Create(map[string]any{
+		"conversation_id": conversationID, "actor_id": actorID, "target_id": targetID,
+		"action": action, "created_at": time.Now(),
+	}).Error
+}
+
 func UpdateMemberRole(operatorID int64, conversationID int64, targetUserID int64, role string) (ConversationMemberDTO, error) {
 	role = strings.TrimSpace(role)
 	// 当前接口只允许 owner 在 admin/member 之间切换。
@@ -567,7 +693,7 @@ func UpdateMemberRole(operatorID int64, conversationID int64, targetUserID int64
 		}
 		target.Role = role
 		updated = target
-		return nil
+		return recordConversationAudit(tx, conversationID, operatorID, targetUserID, "role_"+role)
 	})
 	if err != nil {
 		return ConversationMemberDTO{}, fmt.Errorf("更新成员角色失败: %w", err)
@@ -583,7 +709,7 @@ func UpdateGroupProfile(operatorID int64, conversationID int64, title string, av
 	avatarURL = strings.TrimSpace(avatarURL)
 	if title == "" ||
 		utf8.RuneCountInString(title) > maxGroupTitleRunes ||
-		utf8.RuneCountInString(avatarURL) > maxGroupAvatarURLRunes {
+		utf8.RuneCountInString(avatarURL) > maxGroupAvatarURLRunes || (avatarURL != "" && !ValidateResourceReference(avatarURL)) {
 		return ConversationDetailDTO{}, ErrValidation
 	}
 
@@ -600,6 +726,9 @@ func UpdateGroupProfile(operatorID int64, conversationID int64, title string, av
 		if operator.Role != MemberRoleOwner && operator.Role != MemberRoleAdmin {
 			return ErrPermissionDenied
 		}
+		if err := validateGroupAvatar(tx, operatorID, avatarURL, stringValue(found.AvatarURL)); err != nil {
+			return err
+		}
 		// avatarURL 为空时写 NULL，和创建群聊时的可选字段语义保持一致。
 		if err := tx.Model(&found).Updates(map[string]any{
 			"title":      optionalString(title),
@@ -614,7 +743,7 @@ func UpdateGroupProfile(operatorID int64, conversationID int64, title string, av
 			return err
 		}
 		detail = found.ToDetailDTO(members)
-		return nil
+		return recordConversationAudit(tx, conversationID, operatorID, conversationID, "profile_updated")
 	})
 	if err != nil {
 		return ConversationDetailDTO{}, fmt.Errorf("修改群资料失败: %w", err)
@@ -682,6 +811,7 @@ func (m ConversationMember) ToDTO() ConversationMemberDTO {
 // conversationListRow 是会话列表 SQL 的扫描目标。
 // 独立于 Conversation 可以避免把 member_count 这种查询派生字段塞进表模型。
 type conversationListRow struct {
+	StateRevision     int64
 	ID                int64
 	Type              string
 	DirectKey         *string
@@ -710,7 +840,7 @@ func (r conversationListRow) ToDTO(lastMessage *MessageDTO, unreadCount int64) C
 		LastMessage:       lastMessage,
 		UnreadCount:       unreadCount,
 	}
-	item.UnreadRevision = unreadRevision(item.LastMessageID, item.LastReadMessageID)
+	item.UnreadRevision = r.StateRevision
 	return item
 }
 
@@ -719,44 +849,61 @@ func (r conversationListRow) ToDTO(lastMessage *MessageDTO, unreadCount int64) C
 func GetConversationUnreadState(userID int64, conversationID int64) (ConversationUnreadStateDTO, error) {
 	var state ConversationUnreadStateDTO
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		member, err := ensureActiveMemberWithDB(tx, userID, conversationID)
-		if err != nil {
-			return err
-		}
-
-		var conversation Conversation
-		if err := tx.Select("id", "last_message_id").First(&conversation, conversationID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrConversationNotFound
-			}
-			return err
-		}
-
-		unreadCount, err := countUnreadMessagesWithDB(tx, userID, conversationID)
-		if err != nil {
-			return err
-		}
-		lastMessageID := int64Value(conversation.LastMessageID)
-		lastReadMessageID := int64Value(member.LastReadMessageID)
-		state = ConversationUnreadStateDTO{
-			ConversationID:    conversationID,
-			UnreadCount:       unreadCount,
-			LastMessageID:     lastMessageID,
-			LastReadMessageID: lastReadMessageID,
-			LastReadAt:        timeString(member.LastReadAt),
-			Revision:          unreadRevision(lastMessageID, lastReadMessageID),
-		}
-		return nil
-	})
-	if err != nil {
-		return ConversationUnreadStateDTO{}, fmt.Errorf("查询会话未读状态失败: %w", err)
-	}
-	return state, nil
+		var err error
+		state, err = getConversationUnreadState(tx, userID, conversationID)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return state, err
 }
 
-func unreadRevision(lastMessageID int64, lastReadMessageID int64) int64 {
-	// 两个输入都只增不减，因此它们的和也是稳定的单调版本号。
-	return lastMessageID + lastReadMessageID
+func getConversationUnreadState(tx *gorm.DB, userID int64, conversationID int64) (ConversationUnreadStateDTO, error) {
+	member, err := ensureActiveMemberWithDB(tx, userID, conversationID)
+	if err != nil {
+		return ConversationUnreadStateDTO{}, err
+	}
+	var conversation Conversation
+	if err := tx.Select("id", "last_message_id", "state_revision").First(&conversation, conversationID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ConversationUnreadStateDTO{}, ErrConversationNotFound
+		}
+		return ConversationUnreadStateDTO{}, err
+	}
+	unreadCount, err := countUnreadMessagesWithDB(tx, userID, conversationID)
+	if err != nil {
+		return ConversationUnreadStateDTO{}, err
+	}
+	return ConversationUnreadStateDTO{
+		ConversationID: conversationID, UnreadCount: unreadCount, LastMessageID: int64Value(conversation.LastMessageID),
+		LastReadMessageID: int64Value(member.LastReadMessageID), LastReadAt: timeString(member.LastReadAt),
+		Revision: conversation.StateRevision,
+	}, nil
+}
+
+// GetConversationUnreadStates 在一次 SQL 的一致性视图中计算接收者未读数。
+func GetConversationUnreadStates(conversationID int64, memberIDs []int64, senderID int64) ([]ConversationUnreadChangedEvent, error) {
+	if len(memberIDs) == 0 {
+		return nil, nil
+	}
+	var rows []struct {
+		UserID, LastMessageID, LastReadMessageID, UnreadCount, Revision int64
+		LastReadAt                                                      *time.Time
+	}
+	err := DB.Table("conversation_members AS cm").
+		Select("cm.user_id, COALESCE(c.last_message_id, 0) AS last_message_id, COALESCE(cm.last_read_message_id, 0) AS last_read_message_id, cm.last_read_at, c.state_revision AS revision, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.status = ? AND m.sender_id <> cm.user_id AND m.id > COALESCE(cm.last_read_message_id, 0)) AS unread_count", MessageStatusNormal).
+		Joins("JOIN conversations c ON c.id = cm.conversation_id").
+		Where("cm.conversation_id = ? AND cm.status = ? AND cm.user_id IN ? AND cm.user_id <> ?", conversationID, MemberStatusActive, memberIDs, senderID).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	result := make([]ConversationUnreadChangedEvent, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, ConversationUnreadChangedEvent{UserID: row.UserID, State: ConversationUnreadStateDTO{
+			ConversationID: conversationID, LastMessageID: row.LastMessageID, LastReadMessageID: row.LastReadMessageID,
+			LastReadAt: timeString(row.LastReadAt), UnreadCount: row.UnreadCount, Revision: row.Revision,
+		}})
+	}
+	return result, nil
 }
 
 func findDirectConversationByKey(directKey string) (Conversation, error) {
@@ -772,7 +919,7 @@ func findDirectConversationByKey(directKey string) (Conversation, error) {
 }
 
 // loadConversationListLastMessages 一次性补齐列表中的最后消息，避免每个会话单独查一次 messages。
-func loadConversationListLastMessages(rows []conversationListRow) (map[int64]*MessageDTO, error) {
+func loadConversationListLastMessages(db *gorm.DB, rows []conversationListRow) (map[int64]*MessageDTO, error) {
 	messageIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		if messageID := int64Value(row.LastMessageID); messageID > 0 {
@@ -786,7 +933,7 @@ func loadConversationListLastMessages(rows []conversationListRow) (map[int64]*Me
 	}
 
 	var messages []Message
-	if err := DB.Where("id IN ?", messageIDs).Find(&messages).Error; err != nil {
+	if err := db.Where("id IN ?", messageIDs).Find(&messages).Error; err != nil {
 		return nil, fmt.Errorf("批量查询会话最后消息失败: %w", err)
 	}
 	for _, message := range messages {
@@ -803,7 +950,7 @@ type conversationUnreadCountRow struct {
 
 // loadConversationUnreadCounts 用一次 GROUP BY 计算列表内全部未读数。
 // 已读游标仍来自当前用户的 active 成员记录，计算口径与单会话未读接口一致。
-func loadConversationUnreadCounts(userID int64, rows []conversationListRow) (map[int64]int64, error) {
+func loadConversationUnreadCounts(db *gorm.DB, userID int64, rows []conversationListRow) (map[int64]int64, error) {
 	conversationIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
 		conversationIDs = append(conversationIDs, row.ID)
@@ -815,7 +962,7 @@ func loadConversationUnreadCounts(userID int64, rows []conversationListRow) (map
 	}
 
 	var unreadRows []conversationUnreadCountRow
-	err := DB.Table("messages AS m").
+	err := db.Table("messages AS m").
 		Select("m.conversation_id, COUNT(*) AS unread_count").
 		Joins("JOIN conversation_members cm ON cm.conversation_id = m.conversation_id").
 		Where("m.conversation_id IN ?", conversationIDs).
@@ -925,21 +1072,36 @@ func uniquePositiveIDs(ids []int64) []int64 {
 // ensureGroupConversationWithDB 在指定事务/连接中确认会话是群聊。
 // 群管理事务内部使用它，避免事务外读取到的状态和事务内更新不一致。
 func ensureGroupConversationWithDB(db *gorm.DB, conversationID int64) (Conversation, error) {
-	if conversationID <= 0 {
-		return Conversation{}, ErrConversationNotFound
-	}
-	var conversation Conversation
-	err := db.First(&conversation, conversationID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return Conversation{}, ErrConversationNotFound
-	}
+	conversation, err := lockConversation(db, conversationID)
 	if err != nil {
-		return Conversation{}, fmt.Errorf("查询会话失败: %w", err)
+		return Conversation{}, err
 	}
 	if conversation.Type != ConversationTypeGroup {
 		return Conversation{}, ErrGroupOnly
 	}
 	return conversation, nil
+}
+
+// lockConversation 是同一会话的写入顺序入口。所有写事务先锁会话行，
+// 再读成员和消息，保证撤回、权限变更和消息 ID 分配按同一顺序生效。
+func lockConversation(db *gorm.DB, conversationID int64) (Conversation, error) {
+	if conversationID <= 0 {
+		return Conversation{}, ErrConversationNotFound
+	}
+	var conversation Conversation
+	err := db.Clauses(clause.Locking{Strength: "UPDATE"}).First(&conversation, conversationID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Conversation{}, ErrConversationNotFound
+	}
+	if err != nil {
+		return Conversation{}, fmt.Errorf("锁定会话失败: %w", err)
+	}
+	return conversation, nil
+}
+
+func advanceConversationRevision(db *gorm.DB, conversationID int64) error {
+	return db.Model(&Conversation{}).Where("id = ?", conversationID).
+		UpdateColumn("state_revision", gorm.Expr("state_revision + 1")).Error
 }
 
 // ensureActiveMemberWithConversationDB 在指定事务/连接中确认用户是 active 成员。

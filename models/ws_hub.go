@@ -23,7 +23,9 @@ type WSConnection struct {
 	LastActiveAt time.Time
 	Send         chan []byte
 
-	closeOnce sync.Once
+	sendMu sync.Mutex
+	closed bool
+	Done   chan struct{}
 }
 
 // NewWSConnection 创建一条连接的内存对象。
@@ -36,18 +38,28 @@ func NewWSConnection(userID int64, deviceID string) *WSConnection {
 		ConnectedAt:  now,
 		LastActiveAt: now,
 		Send:         make(chan []byte, wsSendBufferSize),
+		Done:         make(chan struct{}),
 	}
 }
 
-// Close 关闭发送队列。closeOnce 防止断线、移除、异常路径重复 close channel。
+// Close 串行化发送与关闭。发送方确认连接已关闭后结束，避免 send-on-closed 竞态。
 func (c *WSConnection) Close() {
-	c.closeOnce.Do(func() {
-		close(c.Send)
-	})
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.closeLocked()
+}
+
+func (c *WSConnection) closeLocked() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.Done)
+	close(c.Send)
 }
 
 // SendEvent 把事件序列化后放入连接发送队列。
-// 为了保护 Hub，不让一个慢客户端阻塞整个服务，队列满时直接放弃实时投递。
+// 为了保护 Hub，不让一个慢客户端阻塞整个服务，队列满时让连接主动重连以补齐快照。
 func (c *WSConnection) SendEvent(event WSEvent) {
 	payload, err := json.Marshal(event)
 	if err != nil {
@@ -56,15 +68,17 @@ func (c *WSConnection) SendEvent(event WSEvent) {
 	c.SendBytes(payload)
 }
 
-// SendBytes 使用 recover 兜底 channel 已关闭的极端竞态。
-// Remove 和 Broadcast 可能在不同 goroutine 同时发生，这里保证投递失败不会拖垮服务。
+// SendBytes 不阻塞 Hub。发送队列满时主动断线，让客户端重连后通过快照补齐。
 func (c *WSConnection) SendBytes(payload []byte) {
-	defer func() {
-		_ = recover()
-	}()
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.closed {
+		return
+	}
 	select {
 	case c.Send <- payload:
 	default:
+		c.closeLocked()
 	}
 }
 
@@ -86,15 +100,20 @@ func NewWSHub() *WSHub {
 }
 
 // Add 注册连接。按 user_id 再按 connection_id 分组，便于给某个用户所有端投递。
-func (h *WSHub) Add(conn *WSConnection) {
+func (h *WSHub) Add(conn *WSConnection) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	// 按账号限制单节点上的活跃连接。不同设备仍可同时在线。
+	if len(h.connections[conn.UserID]) >= 8 {
+		return false
+	}
 	if h.connections[conn.UserID] == nil {
 		h.connections[conn.UserID] = make(map[string]*WSConnection)
 	}
 	h.connections[conn.UserID][conn.ID] = conn
 	h.presenceRevisions[conn.UserID]++
+	return true
 }
 
 // Remove 移除连接并关闭发送队列。

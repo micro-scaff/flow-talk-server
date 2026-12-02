@@ -1,9 +1,12 @@
 package models
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,6 +47,9 @@ var (
 	ErrMessageForbidden = errors.New("无权操作该消息")
 	// ErrReadCursorInvalid 表示已读游标不属于当前会话。
 	ErrReadCursorInvalid = errors.New("无效已读游标")
+	// ErrMessageIdempotencyConflict 表示同一发送者尝试用相同请求键提交不同消息。
+	ErrMessageIdempotencyConflict = errors.New("发送请求标识已用于其他消息")
+	errMessageInsertRace          = errors.New("消息已被并发写入")
 )
 
 // Message 映射 messages 表。所有单聊和群聊消息统一存在这里。
@@ -86,9 +92,10 @@ type SendMessageResult struct {
 // MessagePageDTO 是历史消息分页响应。
 // NextBeforeID 使用当前页最后一条消息 ID，客户端下一页传 before_id 即可继续向前翻。
 type MessagePageDTO struct {
-	Items        []MessageDTO `json:"items"`
-	NextBeforeID int64        `json:"next_before_id"`
-	HasMore      bool         `json:"has_more"`
+	Items          []MessageDTO `json:"items"`
+	NextBeforeID   int64        `json:"next_before_id"`
+	HasMore        bool         `json:"has_more"`
+	UnavailableIDs []int64      `json:"unavailable_ids,omitempty"`
 }
 
 // SendMessage 写入消息，并同步更新会话最后消息。
@@ -118,6 +125,11 @@ func SendMessageWithResult(senderID int64, conversationID int64, clientMsgID str
 	var saved Message
 	created := false
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 先锁会话，再分配消息 ID。这样同一会话不会出现小 ID 晚于大 ID 提交，
+		// 也不会在成员移除事务已生效后继续使用旧的 active 权限。
+		if _, err := lockConversation(tx, conversationID); err != nil {
+			return err
+		}
 		// 发送消息前必须确认发送者仍是 active 成员。
 		if _, err := ensureActiveMemberWithDB(tx, senderID, conversationID); err != nil {
 			return err
@@ -126,10 +138,8 @@ func SendMessageWithResult(senderID int64, conversationID int64, clientMsgID str
 		// client_msg_id 用于客户端重试幂等；已有消息直接返回。
 		existing, err := findMessageByClientMsgIDWithDB(tx, senderID, clientMsgID)
 		if err == nil {
-			// client_msg_id 只允许作为“同一发送者、同一会话”的重试凭据。
-			// 如果客户端把同一个 client_msg_id 复用到另一个会话，应按参数错误处理，而不是返回旧会话消息。
-			if existing.ConversationID != conversationID {
-				return ErrValidation
+			if !matchesMessageRequest(existing, conversationID, messageType, content) {
+				return ErrMessageIdempotencyConflict
 			}
 			saved = existing
 			created = false
@@ -150,30 +160,23 @@ func SendMessageWithResult(senderID int64, conversationID int64, clientMsgID str
 		}
 		if err := tx.Create(&message).Error; err != nil {
 			if isDuplicateKey(err) {
-				// 并发重试可能同时 INSERT 同一个 client_msg_id。
-				// 其中一个请求成功后，其它请求命中唯一键冲突，转为查询已有消息并按幂等成功返回。
-				existing, findErr := findMessageByClientMsgIDWithDB(tx, senderID, clientMsgID)
-				if findErr != nil {
-					return findErr
-				}
-				if existing.ConversationID != conversationID {
-					return ErrValidation
-				}
-				saved = existing
-				created = false
-				return nil
+				// 不同会话仍可能同时竞争发送者级别的唯一键。回滚后用新快照识别胜出请求。
+				return errMessageInsertRace
 			}
 			return err
 		}
 
+		if err := bindMessageResource(tx, message); err != nil {
+			return err
+		}
 		updates := map[string]any{
 			"last_message_id": message.ID,
 			"last_message_at": message.SentAt,
+			"state_revision":  gorm.Expr("state_revision + 1"),
 		}
-		// 并发发送时，较小 ID 的事务可能更晚提交。只允许更大的消息 ID 推进摘要，
-		// 防止旧事务把 conversations.last_message_id 回退到更早的消息。
+		// 持有会话锁期间，当前消息是最后一条正常消息。
 		if err := tx.Model(&Conversation{}).
-			Where("id = ? AND (last_message_id IS NULL OR last_message_id < ?)", conversationID, message.ID).
+			Where("id = ?", conversationID).
 			Updates(updates).Error; err != nil {
 			return err
 		}
@@ -181,6 +184,12 @@ func SendMessageWithResult(senderID int64, conversationID int64, clientMsgID str
 		created = true
 		return nil
 	})
+	if errors.Is(err, errMessageInsertRace) {
+		saved, err = findMessageByClientMsgIDWithDB(DB, senderID, clientMsgID)
+		if err == nil && !matchesMessageRequest(saved, conversationID, messageType, content) {
+			err = ErrMessageIdempotencyConflict
+		}
+	}
 	if err != nil {
 		return SendMessageResult{}, fmt.Errorf("发送消息失败: %w", err)
 	}
@@ -190,8 +199,31 @@ func SendMessageWithResult(senderID int64, conversationID int64, clientMsgID str
 	}, nil
 }
 
+// matchesMessageRequest 比较业务内容。MySQL JSON 会规范化键顺序和空白，
+// 因此不能直接按字节判断客户端原始 JSON 是否相同。
+func matchesMessageRequest(saved Message, conversationID int64, messageType string, content json.RawMessage) bool {
+	if saved.ConversationID != conversationID || saved.MessageType != messageType {
+		return false
+	}
+	var existing, incoming any
+	for _, item := range []struct {
+		raw    json.RawMessage
+		target *any
+	}{{saved.Content, &existing}, {content, &incoming}} {
+		decoder := json.NewDecoder(bytes.NewReader(item.raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(item.target); err != nil {
+			return false
+		}
+	}
+	return reflect.DeepEqual(existing, incoming)
+}
+
 // ListMessages 按消息 ID 游标分页查询历史消息。
-func ListMessages(userID int64, conversationID int64, beforeID int64, limit int) (MessagePageDTO, error) {
+func ListMessages(userID int64, conversationID int64, beforeID int64, limit int, aroundIDs ...int64) (MessagePageDTO, error) {
+	if beforeID < 0 || (len(aroundIDs) > 0 && (aroundIDs[0] < 0 || (aroundIDs[0] > 0 && beforeID > 0))) {
+		return MessagePageDTO{}, ErrValidation
+	}
 	if err := EnsureMessageAccess(userID, conversationID); err != nil {
 		return MessagePageDTO{}, err
 	}
@@ -201,20 +233,42 @@ func ListMessages(userID int64, conversationID int64, beforeID int64, limit int)
 	// 聊天历史通常只关心“是否还有上一页”，COUNT 大表成本更高。
 	queryLimit := pageLimit + 1
 
-	query := DB.Where("conversation_id = ? AND status = ?", conversationID, MessageStatusNormal)
+	query := DB.Model(&Message{}).Where("conversation_id = ? AND status = ?", conversationID, MessageStatusNormal)
 	if beforeID > 0 {
 		query = query.Where("id < ?", beforeID)
 	}
 
+	// 搜索定位窗口以目标消息为中心，避免用户必须连续加载多页才能找到命中。
+	var following []Message
+	if len(aroundIDs) > 0 && aroundIDs[0] > 0 {
+		target := aroundIDs[0]
+		var count int64
+		if err := query.Session(&gorm.Session{}).Where("id = ?", target).Count(&count).Error; err != nil {
+			return MessagePageDTO{}, err
+		}
+		if count == 0 {
+			return MessagePageDTO{}, ErrMessageNotFound
+		}
+		if err := query.Session(&gorm.Session{}).Where("id > ?", target).Order("id asc").Limit(pageLimit / 2).Find(&following).Error; err != nil {
+			return MessagePageDTO{}, err
+		}
+		query = query.Where("id <= ?", target)
+		queryLimit -= len(following)
+	}
 	var messages []Message
 	if err := query.Order("id desc").Limit(queryLimit).Find(&messages).Error; err != nil {
 		return MessagePageDTO{}, fmt.Errorf("查询历史消息失败: %w", err)
 	}
 
-	hasMore := len(messages) > pageLimit
+	hasMore := len(messages) >= queryLimit
 	if hasMore {
-		messages = messages[:pageLimit]
+		messages = messages[:queryLimit-1]
 	}
+	for _, message := range following {
+		messages = append(messages, message)
+	}
+	// 窗口查询的后半部分按升序取距离最近的消息，再恢复约定的降序输出。
+	sort.Slice(messages, func(i, j int) bool { return messages[i].ID > messages[j].ID })
 
 	// 数据库按 id desc 取最近消息，接口保持这个顺序返回；
 	// 前端如需从旧到新展示，可以在本地按 id 升序排列。
@@ -232,6 +286,40 @@ func ListMessages(userID int64, conversationID int64, beforeID int64, limit int)
 	}, nil
 }
 
+// ListUnavailableMessageIDs 校准客户端已经缓存的分页。撤回通知可能在离线期间丢失，
+// 客户端回传已缓存的 ID 后，服务端返回当前不再可见的记录，而无需重新下载各页正文。
+func ListUnavailableMessageIDs(userID, conversationID int64, knownIDs []int64) ([]int64, error) {
+	if len(knownIDs) == 0 {
+		return nil, nil
+	}
+	if len(knownIDs) > 1000 {
+		return nil, ErrValidation
+	}
+	if err := EnsureMessageAccess(userID, conversationID); err != nil {
+		return nil, err
+	}
+	positive := uniquePositiveIDs(knownIDs)
+	if len(positive) == 0 {
+		return nil, nil
+	}
+	var visible []int64
+	if err := DB.Model(&Message{}).Where("conversation_id = ? AND status = ? AND id IN ?", conversationID, MessageStatusNormal, positive).
+		Pluck("id", &visible).Error; err != nil {
+		return nil, err
+	}
+	present := make(map[int64]struct{}, len(visible))
+	for _, id := range visible {
+		present[id] = struct{}{}
+	}
+	var unavailable []int64
+	for _, id := range positive {
+		if _, ok := present[id]; !ok {
+			unavailable = append(unavailable, id)
+		}
+	}
+	return unavailable, nil
+}
+
 // RecallMessage 软撤回消息：数据库保留消息正文，只把状态标记为 recalled。
 // 当前版本只允许发送者本人撤回自己的正常消息；接口、搜索和未读统计只展示 normal 消息。
 func RecallMessage(userID int64, messageID int64) error {
@@ -239,7 +327,16 @@ func RecallMessage(userID int64, messageID int64) error {
 		return ErrValidation
 	}
 
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	// 第一次查询只定位会话。锁定会话后重新读取消息和成员，避免沿用旧的状态。
+	initial, err := FindMessageByID(messageID)
+	if err != nil {
+		return err
+	}
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := lockConversation(tx, initial.ConversationID); err != nil {
+			return err
+		}
+
 		message, err := findMessageByIDWithDB(tx, messageID)
 		if err != nil {
 			return err
@@ -267,7 +364,14 @@ func RecallMessage(userID int64, messageID int64) error {
 			return err
 		}
 
-		return refreshConversationLastMessageAfterRecall(tx, message)
+		if err := refreshConversationLastMessageAfterRecall(tx, message); err != nil {
+			return err
+		}
+		// 撤回任意消息都可能影响未读计数，即使会话摘要指向的消息没有变化。
+		if err := advanceConversationRevision(tx, message.ConversationID); err != nil {
+			return err
+		}
+		return recordConversationAudit(tx, message.ConversationID, userID, messageID, "message_recalled")
 	})
 	if err != nil {
 		return fmt.Errorf("撤回消息失败: %w", err)
@@ -276,14 +380,17 @@ func RecallMessage(userID int64, messageID int64) error {
 }
 
 // MarkConversationRead 更新当前用户在会话中的已读游标。
-func MarkConversationRead(userID int64, conversationID int64, lastReadMessageID int64) (ConversationUnreadStateDTO, error) {
-	if userID <= 0 || conversationID <= 0 || lastReadMessageID <= 0 {
+func MarkConversationRead(userID int64, conversationID int64, lastReadMessageID int64, receiptIDs ...int64) (ConversationUnreadStateDTO, error) {
+	if userID <= 0 || conversationID <= 0 || lastReadMessageID <= 0 || len(receiptIDs) > maxMessagePageLimit {
 		return ConversationUnreadStateDTO{}, ErrValidation
 	}
 
+	var state ConversationUnreadStateDTO
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		member, err := ensureActiveMemberWithDB(tx, userID, conversationID)
-		if err != nil {
+		if _, err := lockConversation(tx, conversationID); err != nil {
+			return err
+		}
+		if _, err := ensureActiveMemberWithDB(tx, userID, conversationID); err != nil {
 			return err
 		}
 
@@ -296,29 +403,34 @@ func MarkConversationRead(userID int64, conversationID int64, lastReadMessageID 
 			return ErrReadCursorInvalid
 		}
 
-		currentReadID := int64Value(member.LastReadMessageID)
-		readAt := time.Now()
-		if lastReadMessageID > currentReadID {
-			updates := map[string]any{
-				"last_read_message_id": lastReadMessageID,
-				"last_read_at":         readAt,
-			}
-			err = tx.Model(&ConversationMember{}).
-				Where("conversation_id = ? AND user_id = ?", conversationID, userID).
-				Updates(updates).Error
-			if err != nil {
+		// 条件更新使游标只向前移动，并确保无权限记录不会被意外更新。
+		update := tx.Model(&ConversationMember{}).
+			Where("conversation_id = ? AND user_id = ? AND status = ? AND (last_read_message_id IS NULL OR last_read_message_id < ?)",
+				conversationID, userID, MemberStatusActive, lastReadMessageID).
+			Updates(map[string]any{"last_read_message_id": lastReadMessageID, "last_read_at": time.Now()})
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected != 0 {
+			if err := advanceConversationRevision(tx, conversationID); err != nil {
 				return err
 			}
-			return nil
 		}
-		return nil
+		// 仅写客户端已展示的正常消息，并与游标事务一起提交；失败时客户端可安全重试。
+		if len(receiptIDs) > 0 {
+			if err := tx.Exec(`INSERT INTO message_receipts (message_id, user_id, status, updated_at)
+     SELECT id, ?, ?, NOW() FROM messages
+     WHERE conversation_id = ? AND status = ? AND sender_id <> ? AND id <= ? AND id IN ?
+     ON DUPLICATE KEY UPDATE status = ?, updated_at = NOW()`,
+				userID, MessageReceiptRead, conversationID, MessageStatusNormal, userID, lastReadMessageID, receiptIDs, MessageReceiptRead).Error; err != nil {
+				return err
+			}
+		}
+		state, err = getConversationUnreadState(tx, userID, conversationID)
+		return err
 	})
 	if err != nil {
 		return ConversationUnreadStateDTO{}, fmt.Errorf("标记已读失败: %w", err)
-	}
-	state, err := GetConversationUnreadState(userID, conversationID)
-	if err != nil {
-		return ConversationUnreadStateDTO{}, fmt.Errorf("读取已读后的未读状态失败: %w", err)
 	}
 	return state, nil
 }
@@ -382,6 +494,10 @@ func EnsureMessageAccess(userID int64, conversationID int64) error {
 
 // ToDTO 把消息数据库模型转换成接口输出模型。
 func (m Message) ToDTO() MessageDTO {
+	// 幂等重试可能返回已撤回状态，应返回消息标识而不能重新显示原正文。
+	if m.Status == MessageStatusRecalled {
+		m.Content = nil
+	}
 	return MessageDTO{
 		ID:             m.ID,
 		ConversationID: m.ConversationID,
@@ -420,7 +536,7 @@ func validateMessageContent(messageType string, content json.RawMessage) error {
 		if err := json.Unmarshal(content, &payload); err != nil {
 			return ErrInvalidMessageContent
 		}
-		if strings.TrimSpace(payload.URL) == "" {
+		if !ValidateResourceReference(payload.URL) {
 			return ErrInvalidMessageContent
 		}
 		return nil
@@ -431,7 +547,7 @@ func validateMessageContent(messageType string, content json.RawMessage) error {
 		if err := json.Unmarshal(content, &payload); err != nil {
 			return ErrInvalidMessageContent
 		}
-		if strings.TrimSpace(payload.URL) == "" {
+		if !ValidateResourceReference(payload.URL) {
 			return ErrInvalidMessageContent
 		}
 		return nil

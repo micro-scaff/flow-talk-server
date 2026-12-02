@@ -3,6 +3,7 @@ package models
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // PresenceQueryType 是批量在线状态接口的人员范围枚举。
@@ -121,15 +122,39 @@ func BatchUserPresence(provider PresenceProvider, userIDs []int64) ([]PresenceDT
 		provider = NewHubPresenceProvider(nil)
 	}
 
-	// 当前数据量较小，逐个查询可读性更好。
-	// 后续如果需要大批量在线状态，可以把 LatestDeviceSeenAt 改成批量 SQL。
-	result := make([]PresenceDTO, 0, len(userIDs))
-	for _, userID := range userIDs {
-		presence, err := GetUserPresence(provider, userID)
-		if err != nil {
-			return nil, err
+	// 在线状态从 provider 批量读取。仅对需要补齐最近在线时间的用户查设备表，
+	// 用一条聚合 SQL 代替逐个查询，并兼容一名用户持有多条设备记录。
+	result, err := provider.BatchPresence(userIDs)
+	if err != nil {
+		return nil, err
+	}
+	missingIDs := make([]int64, 0, len(result))
+	for _, item := range result {
+		if item.LastActiveAt == "" {
+			missingIDs = append(missingIDs, item.UserID)
 		}
-		result = append(result, presence)
+	}
+	if len(missingIDs) == 0 {
+		return result, nil
+	}
+	var seenRows []struct {
+		UserID   int64
+		LastSeen *time.Time
+	}
+	if err := DB.Model(&UserDevice{}).Select("user_id, MAX(updated_at) AS last_seen").
+		Where("user_id IN ?", missingIDs).Group("user_id").Scan(&seenRows).Error; err != nil {
+		return nil, err
+	}
+	seenByUser := make(map[int64]*time.Time, len(seenRows))
+	for _, row := range seenRows {
+		seenByUser[row.UserID] = row.LastSeen
+	}
+	for i := range result {
+		if result[i].LastActiveAt != "" {
+			result[i].LastSeenAt = result[i].LastActiveAt
+		} else {
+			result[i].LastSeenAt = timeString(seenByUser[result[i].UserID])
+		}
 	}
 	return result, nil
 }
@@ -173,7 +198,7 @@ func listPresenceUsers(queryType PresenceQueryType, userIDs []int64) ([]User, er
 		return nil, fmt.Errorf("查询在线人员失败: 数据库未初始化")
 	}
 
-	query := DB.Model(&User{})
+	query := DB.Model(&User{}).Select("id", "external_id", "username", "nickname", "auth_source", "status")
 	switch queryType {
 	case PresenceQuerySpecified:
 		userIDs = uniquePositiveIDs(userIDs)

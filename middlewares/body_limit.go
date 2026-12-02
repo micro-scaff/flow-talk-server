@@ -1,7 +1,6 @@
 package middlewares
 
 import (
-	"mime"
 	"net/http"
 
 	"flow-talk/responses"
@@ -17,7 +16,7 @@ const DefaultMaxAPIRequestBodyBytes int64 = 5 << 20
 // 并留出 data URL 前缀、账号、昵称等 JSON 字段开销。
 const MaxRegisterRequestBodyBytes int64 = 14 << 20
 
-// LimitAPIRequestBody 限制 multipart 以外的 API 请求体大小，避免注册头像、设备信息或消息内容被异常放大后占满内存。
+// LimitAPIRequestBody 限制 API 请求体大小，避免注册头像、设备信息或消息内容被异常放大后占满内存。
 // 不能只检查 application/json：ShouldBindJSON 会强制解析 JSON，客户端可以伪造 Content-Type 绕过仅按类型判断的限制。
 // Content-Length 可用时会在读取前返回 413；分块请求则由 MaxBytesReader 在读取过程中强制截断。
 func LimitAPIRequestBody(maxBytes int64) gin.HandlerFunc {
@@ -31,12 +30,8 @@ func LimitAPIRequestBodyWithPathLimits(maxBytes int64, pathLimits map[string]int
 		maxBytes = DefaultMaxAPIRequestBodyBytes
 	}
 	return func(c *gin.Context) {
-		if isMultipartContentType(c.GetHeader("Content-Type")) {
-			c.Next()
-			return
-		}
 		requestMaxBytes := maxBytes
-		if pathMaxBytes := pathLimits[c.Request.URL.Path]; pathMaxBytes > 0 {
+		if pathMaxBytes := pathLimits[c.FullPath()]; pathMaxBytes > 0 {
 			requestMaxBytes = pathMaxBytes
 		}
 		if c.Request.ContentLength > requestMaxBytes {
@@ -46,12 +41,4 @@ func LimitAPIRequestBodyWithPathLimits(maxBytes int64, pathLimits map[string]int
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, requestMaxBytes)
 		c.Next()
 	}
-}
-
-func isMultipartContentType(value string) bool {
-	mediaType, _, err := mime.ParseMediaType(value)
-	if err != nil {
-		return false
-	}
-	return mediaType == "multipart/form-data"
 }

@@ -2,8 +2,10 @@ package models
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"gopkg.in/ini.v1"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 const (
@@ -39,6 +42,10 @@ type AppConfig struct {
 	JWT JWTConfig
 	// Redis 保存跨节点实时投递和在线状态配置。默认关闭，关闭时继续使用单进程内存实现。
 	Redis RedisConfig
+	// DemoAuthEnabled 在本地显式启用演示身份，release 模式始终禁用。
+	DemoAuthEnabled bool
+	UserCenter      *UserCenterVerifier
+	MediaQuotaBytes int64
 }
 
 // LogFields 返回适合启动日志打印的配置摘要。
@@ -52,7 +59,7 @@ func (cfg AppConfig) LogFields() map[string]any {
 			"password":   maskSecret(cfg.MySQL.Password),
 			"database":   cfg.MySQL.Database,
 			"parse_time": cfg.MySQL.ParseTime,
-			"dsn":        maskDSN(cfg.MySQL.DSN),
+			"dsn":        maskSecret(cfg.MySQL.DSN),
 		},
 		"http": map[string]any{
 			"addr": cfg.HTTP.Addr,
@@ -97,6 +104,9 @@ type HTTPConfig struct {
 	Addr string
 	// Mode 是 Gin 模式：debug / release / test。
 	Mode string
+	// AllowedOrigins 是代理后允许访问 HTTP 和 WebSocket 的浏览器来源。
+	AllowedOrigins []string
+	TrustedProxies []string
 }
 
 // JWTConfig 保存本地登录 token 的签名密钥和有效期。
@@ -143,6 +153,7 @@ func LoadConfig(path string) (AppConfig, error) {
 	// MustString / MustBool 用来提供默认值。
 	// strings.TrimSpace 可以避免配置里多写空格导致连接失败。
 	cfg := AppConfig{
+		DemoAuthEnabled: file.Section("auth").Key("enable_demo").MustBool(false),
 		MySQL: MySQLConfig{
 			Host:      strings.TrimSpace(mysqlSection.Key("host").MustString("127.0.0.1")),
 			Port:      strings.TrimSpace(mysqlSection.Key("port").MustString("3306")),
@@ -153,8 +164,10 @@ func LoadConfig(path string) (AppConfig, error) {
 			DSN:       strings.TrimSpace(mysqlSection.Key("dsn").String()),
 		},
 		HTTP: HTTPConfig{
-			Addr: strings.TrimSpace(httpSection.Key("addr").MustString(defaultHTTPAddr)),
-			Mode: strings.TrimSpace(httpSection.Key("mode").MustString(defaultGinMode)),
+			Addr:           strings.TrimSpace(httpSection.Key("addr").MustString(defaultHTTPAddr)),
+			Mode:           strings.TrimSpace(httpSection.Key("mode").MustString(defaultGinMode)),
+			AllowedOrigins: splitConfigList(httpSection.Key("allowed_origins").String()),
+			TrustedProxies: splitConfigList(httpSection.Key("trusted_proxies").String()),
 		},
 		JWT: JWTConfig{
 			Secret: strings.TrimSpace(jwtSection.Key("secret").String()),
@@ -168,6 +181,41 @@ func LoadConfig(path string) (AppConfig, error) {
 			Channel:    strings.TrimSpace(redisSection.Key("channel").MustString("flow-talk:message_deliver")),
 			InstanceID: strings.TrimSpace(redisSection.Key("instance_id").String()),
 		},
+	}
+
+	// 部署进程注入的凭据优先于文件。完整 DSN 单独覆盖，方便配置 TLS 和连接超时。
+	if value, ok := os.LookupEnv("FLOW_TALK_MYSQL_DSN"); ok {
+		cfg.MySQL.DSN = value
+	}
+	if value, ok := os.LookupEnv("FLOW_TALK_MYSQL_PASSWORD"); ok {
+		cfg.MySQL.Password = value
+	}
+	if value, ok := os.LookupEnv("FLOW_TALK_JWT_SECRET"); ok {
+		cfg.JWT.Secret = value
+	}
+	if value, ok := os.LookupEnv("FLOW_TALK_REDIS_PASSWORD"); ok {
+		cfg.Redis.Password = value
+	}
+	if cfg.HTTP.Mode == "release" {
+		cfg.DemoAuthEnabled = false
+		if len(cfg.JWT.Secret) < 32 {
+			return AppConfig{}, fmt.Errorf("release 模式要求至少 32 字节的 JWT 签名密钥")
+		}
+	}
+
+	// 可信身份提供方来自进程配置，注册地址不会从登录请求读取。
+	if endpoint := os.Getenv("FLOW_TALK_USER_CENTER_PROFILE_URL"); endpoint != "" {
+		cfg.UserCenter, err = NewUserCenterVerifier(endpoint)
+		if err != nil {
+			return AppConfig{}, err
+		}
+	}
+
+	if quota := os.Getenv("FLOW_TALK_MEDIA_USER_QUOTA_BYTES"); quota != "" {
+		cfg.MediaQuotaBytes, err = strconv.ParseInt(quota, 10, 64)
+		if err != nil || cfg.MediaQuotaBytes <= 0 {
+			return AppConfig{}, fmt.Errorf("媒体配额必须为正数字节数")
+		}
 	}
 
 	// 支持两种 MySQL 配置方式：
@@ -216,6 +264,10 @@ func LoadConfig(path string) (AppConfig, error) {
 	return cfg, nil
 }
 
+func splitConfigList(value string) []string {
+	return strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+}
+
 // BuildDSN 把拆分的 MySQL 配置组装成 GORM/MySQL 驱动可识别的 DSN。
 func (cfg MySQLConfig) BuildDSN() (string, error) {
 	// username 和 database 是连接数据库必须的信息。
@@ -243,18 +295,6 @@ func maskSecret(value string) string {
 	return "******"
 }
 
-func maskDSN(value string) string {
-	// DSN 中 @ 之前通常包含 username/password。
-	// 日志只保留 @ 之后的网络地址和数据库名，便于排查连接目标。
-	if value == "" {
-		return ""
-	}
-	if at := strings.Index(value, "@"); at >= 0 {
-		return "******" + value[at:]
-	}
-	return "******"
-}
-
 func defaultInstanceID() string {
 	// Redis presence 需要区分不同服务实例写入的连接快照。
 	// hostname + pid 对本地多进程和常见部署场景足够稳定，也不需要额外配置。
@@ -269,7 +309,12 @@ func defaultInstanceID() string {
 // main 启动时调用一次；后续 models 包中的方法都复用这个连接池。
 func InitDB(cfg MySQLConfig) error {
 	// gorm.Open 不一定会立刻完成真实网络连接，所以后面还会调用 Ping 做启动期检查。
-	db, err := gorm.Open(mysql.Open(cfg.DSN), &gorm.Config{})
+	// SQL 日志仅记录占位符，避免明文密码和消息正文进入运行日志。
+	dbLogger := logger.New(log.New(os.Stderr, "", log.LstdFlags), logger.Config{
+		SlowThreshold: 200 * time.Millisecond, LogLevel: logger.Warn, ParameterizedQueries: true,
+		IgnoreRecordNotFoundError: true,
+	})
+	db, err := gorm.Open(mysql.Open(cfg.DSN), &gorm.Config{Logger: dbLogger})
 	if err != nil {
 		return fmt.Errorf("连接 MySQL 失败: %w", err)
 	}
@@ -286,6 +331,17 @@ func InitDB(cfg MySQLConfig) error {
 	}
 
 	// 保存到包级变量，models/user_model.go 里的查询方法会复用这个连接。
+	// 启动时报告缺失的迁移，避免服务对外接流量后才在消息或媒体请求中失败。
+	migrator := db.Migrator()
+	if !migrator.HasColumn(&Conversation{}, "state_revision") || !migrator.HasColumn(&Conversation{}, "creation_key") ||
+		!migrator.HasTable("conversation_audit") || !migrator.HasColumn(&UserDevice{}, "device_id") ||
+		!migrator.HasTable(&storedResource{}) {
+		_ = sqlDB.Close()
+		return fmt.Errorf("数据库结构未准备好，请按编号执行 migrations 目录下的迁移")
+	}
+	sqlDB.SetMaxOpenConns(40)
+	sqlDB.SetMaxIdleConns(10)
+	sqlDB.SetConnMaxLifetime(5 * time.Minute)
 	DB = db
 	return nil
 }

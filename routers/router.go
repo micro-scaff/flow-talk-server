@@ -2,6 +2,7 @@ package routers
 
 import (
 	"log"
+	"time"
 
 	"flow-talk/controllers"
 	"flow-talk/middlewares"
@@ -16,7 +17,7 @@ func InitRouter(engine *gin.Engine, cfg models.AppConfig) {
 	// controller 是路由和业务之间的桥。
 	// AuthController 需要 JWT 配置来签发 token，UserController 暂时没有额外依赖。
 	authController := controllers.AuthController{JWT: cfg.JWT}
-	externalAuthController := controllers.ExternalAuthController{JWT: cfg.JWT}
+	externalAuthController := controllers.ExternalAuthController{JWT: cfg.JWT, DemoEnabled: cfg.DemoAuthEnabled && cfg.HTTP.Mode != gin.ReleaseMode, UserCenter: cfg.UserCenter}
 	userController := controllers.UserController{}
 	conversationController := controllers.ConversationController{}
 	messageController := controllers.MessageController{}
@@ -24,7 +25,7 @@ func InitRouter(engine *gin.Engine, cfg models.AppConfig) {
 	deviceController := controllers.DeviceController{}
 	receiptController := controllers.MessageReceiptController{}
 	searchController := controllers.MessageSearchController{}
-	resourceController := controllers.ResourceController{}
+	resourceController := controllers.ResourceController{JWT: cfg.JWT, MediaQuotaBytes: cfg.MediaQuotaBytes}
 
 	// Hub 是当前进程内的 WebSocket 连接管理器。
 	// v4-v7 都围绕它实现单机实时投递和本机在线状态查询。
@@ -69,6 +70,8 @@ func InitRouter(engine *gin.Engine, cfg models.AppConfig) {
 		Bus:              realtimeBus,
 		PresenceTracker:  presenceTracker,
 		PresenceProvider: presenceProvider,
+		AllowedOrigins:   cfg.HTTP.AllowedOrigins,
+		AllowLegacyToken: cfg.HTTP.Mode == gin.DebugMode,
 	}
 	messageController = controllers.MessageController{
 		Hub: wsHub,
@@ -86,23 +89,31 @@ func InitRouter(engine *gin.Engine, cfg models.AppConfig) {
 
 	// /api 放面向客户端的通用接口。
 	api := engine.Group("/api")
-	// 普通 API 请求体统一限制为 5 MiB；multipart 资源上传有自己的独立上限，不受这里影响。
+	// 请求体大小按已匹配的路由决定，客户端声明的媒体类型不会改变限额。
 	api.Use(middlewares.LimitAPIRequestBodyWithPathLimits(
 		middlewares.DefaultMaxAPIRequestBodyBytes,
 		map[string]int64{
-			"/api/auth/register": middlewares.MaxRegisterRequestBodyBytes,
+			"/api/auth/register":    middlewares.MaxRegisterRequestBodyBytes,
+			"/api/resources/upload": controllers.MaxResourceUploadBytes,
 		},
 	))
 	{
-		api.GET("/ws", wsController.Connect)
+		// 全部资源读取统一经过权限控制路径，避免静态服务器绕过会话成员和撤回状态。
+		api.GET("/static/*resourcePath", resourceController.Download)
+		api.HEAD("/static/*resourcePath", resourceController.Download)
+		api.GET("/ws", middlewares.RateLimitByIP(60, time.Minute), wsController.Connect)
+		api.POST("/ws/ticket", middlewares.AuthRequired(cfg.JWT), wsController.Ticket)
 
 		// /api/auth 下放认证相关接口。
 		// 注册和登录不需要 token，否则新用户无法进入系统。
 		auth := api.Group("/auth")
+		authRateLimit := middlewares.RateLimitByIP(30, time.Minute)
 		{
-			auth.POST("/register", authController.Register)
-			auth.POST("/login", authController.Login)
-			auth.POST("/external", externalAuthController.Login)
+			auth.POST("/register", authRateLimit, authController.Register)
+			auth.POST("/login", authRateLimit, authController.Login)
+			auth.POST("/logout", authController.Logout)
+			auth.POST("/external", authRateLimit, externalAuthController.Login)
+			auth.GET("/providers", externalAuthController.Providers)
 		}
 
 		// /api/me 需要 token，用来检查当前登录态是否有效并返回当前用户信息。
@@ -154,7 +165,7 @@ func InitRouter(engine *gin.Engine, cfg models.AppConfig) {
 
 		resources := api.Group("/resources", middlewares.AuthRequired(cfg.JWT))
 		{
-			resources.POST("/upload", resourceController.Upload)
+			resources.POST("/upload", middlewares.RateLimitByIP(20, time.Minute), resourceController.Upload)
 		}
 
 		// /api/admin 放后台或调试接口。

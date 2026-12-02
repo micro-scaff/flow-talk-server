@@ -1,8 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
+	"time"
 
 	"flow-talk/middlewares"
 	"flow-talk/models"
@@ -51,26 +61,61 @@ func main() {
 	}()
 
 	// 5. 创建 Gin 引擎。
-	// gin.Default() 默认带 Logger 和 Recovery 中间件：前者打印请求日志，后者兜底 panic。
-	engine := gin.Default()
-	// 当前服务没有放在反向代理之后，关闭 trusted proxies 可以消除 Gin 的安全警告。
-	if err := engine.SetTrustedProxies(nil); err != nil {
+	// 只记录路径，确保 WS 握手凭据和其它查询参数不会写入应用访问日志。
+	engine := gin.New()
+	engine.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}),
+		gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, recovered any) {
+			// 只记录栈与类型，避免默认恢复逻辑输出请求查询串、Cookie 或正文。
+			log.Printf("请求发生 panic: type=%T\n%s", recovered, debug.Stack())
+			c.AbortWithStatus(http.StatusInternalServerError)
+		}))
+	// 默认不采信请求方提供的代理头。仅显式列出的部署代理可提供来源 IP。
+	if err := engine.SetTrustedProxies(cfg.HTTP.TrustedProxies); err != nil {
 		log.Fatalf("设置 Gin trusted proxies 失败: %v", err)
 	}
 	// 必须在业务路由之前注册 CORS 中间件，才能处理浏览器发出的 OPTIONS 预检请求。
-	engine.Use(middlewares.CORS())
-
-	// 暴露 static 目录，后续上传文件、图片、前端静态资源都可以先放这里。
-	engine.Static("/api/static", "./static")
+	engine.Use(middlewares.CORS(cfg.HTTP.AllowedOrigins))
 
 	// 6. 注册业务路由。
 	// 路由文件只负责把 URL 绑定到 controller，具体业务逻辑放在 controllers/models。
 	routers.InitRouter(engine, cfg)
 
-	// 7. 启动 HTTP 服务。
-	// engine.Run 会阻塞当前 goroutine，直到服务启动失败或进程退出。
+	// 显式设置 HTTP 时间限制。取消根上下文也会通知已升级的 WS 连接退出。
+	root, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// 附件超过保留窗口后才进入后台清理。退出时根上下文停止定时器。
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-root.Done():
+				return
+			case <-ticker.C:
+				if err := models.PurgeAbandonedResources(); err != nil {
+					log.Printf("清理过期未绑定附件失败: %v", err)
+				}
+			}
+		}
+	}()
+	server := &http.Server{
+		Addr: cfg.HTTP.Addr, Handler: engine, ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 2 * time.Minute, IdleTimeout: 75 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return root },
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.ListenAndServe() }()
 	log.Printf("flow-talk server listening on %s", cfg.HTTP.Addr)
-	if err := engine.Run(cfg.HTTP.Addr); err != nil {
-		log.Fatalf("启动 HTTP 服务失败: %v", err)
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("HTTP 服务停止: %v", err)
+		}
+	case <-root.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			log.Printf("HTTP 服务退出超时: %v", err)
+		}
 	}
 }

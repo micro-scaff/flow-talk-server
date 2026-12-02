@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -66,35 +67,30 @@ func UpsertMessageReceipt(messageID int64, userID int64, status string) error {
 	if err != nil {
 		return err
 	}
-	// 只有消息所在会话的 active 成员才能写自己的回执。
-	// 这可以防止任意用户给陌生消息伪造 read/unread 状态。
-	if err := EnsureMessageAccess(userID, message.ConversationID); err != nil {
-		return err
-	}
+	// 收到回执时按会话写事务的统一顺序加锁。移除与撤回一旦提交，
+	// 正在等待的回执便会重新读取状态，无法继续写入已经失效的关系。
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := lockConversation(tx, message.ConversationID); err != nil {
+			return err
+		}
+		if _, err := ensureActiveMemberWithDB(tx, userID, message.ConversationID); err != nil {
+			return err
+		}
+		current, err := findMessageByIDWithDB(tx, messageID)
+		if err != nil {
+			return err
+		}
+		if current.Status != MessageStatusNormal {
+			return ErrMessageNotFound
+		}
 
-	now := time.Now()
-	// message_id + user_id 有唯一索引，天然适合 upsert。
-	// 客户端重复上报 read/unread 时，只更新时间和当前状态。
-	receipt := MessageReceipt{
-		MessageID: messageID,
-		UserID:    userID,
-		Status:    status,
-		UpdatedAt: now,
-	}
-
-	assignments := map[string]any{
-		"updated_at": now,
-		"status":     status,
-	}
-
-	err = DB.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "message_id"}, {Name: "user_id"}},
-		DoUpdates: clause.Assignments(assignments),
-	}).Create(&receipt).Error
-	if err != nil {
-		return fmt.Errorf("写入消息回执失败: %w", err)
-	}
-	return nil
+		now := time.Now()
+		receipt := MessageReceipt{MessageID: messageID, UserID: userID, Status: status, UpdatedAt: now}
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "message_id"}, {Name: "user_id"}},
+			DoUpdates: clause.Assignments(map[string]any{"updated_at": now, "status": status}),
+		}).Create(&receipt).Error
+	})
 }
 
 func MarkMessageRead(messageID int64, userID int64) error {
@@ -113,6 +109,9 @@ func ListMessageReceipts(requestUserID int64, messageID int64) ([]MessageReceipt
 	message, err := FindMessageByID(messageID)
 	if err != nil {
 		return nil, err
+	}
+	if message.Status != MessageStatusNormal {
+		return nil, ErrMessageNotFound
 	}
 	if err := EnsureMessageAccess(requestUserID, message.ConversationID); err != nil {
 		return nil, err
