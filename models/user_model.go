@@ -89,11 +89,15 @@ func (u User) ToDTO() UserDTO {
 		username = "demo-user-" + strconv.FormatInt(u.ID, 10)
 		nickname = username
 	}
+	avatarURL := stringValue(u.AvatarURL)
+	if u.AuthSource == AuthSourceLocal && avatarURL != "" {
+		avatarURL = resourceURLPrefix + "user-avatars/" + strconv.FormatInt(u.ID, 10)
+	}
 	return UserDTO{
 		ID:         u.ID,
 		Username:   username,
 		Nickname:   nickname,
-		AvatarURL:  stringValue(u.AvatarURL),
+		AvatarURL:  avatarURL,
 		AuthSource: u.AuthSource,
 		Status:     u.Status,
 	}
@@ -215,8 +219,11 @@ type UserListOptions struct {
 // ListUsers 返回用户列表，给 controllers/user_controller.go 的客户端接口使用。
 func ListUsers(options UserListOptions) ([]UserDTO, error) {
 	var users []User
-	// Return references for local avatars instead of reading every Base64 payload into memory.
-	query := DB.Model(&User{}).Select("id, external_id, username, nickname, auth_source, status, CASE WHEN auth_source = 'local' AND avatar_url IS NOT NULL THEN CONCAT('/api/static/user-avatars/', id) ELSE avatar_url END AS avatar_url")
+	// 本地头像只查询存在标记，由 ToDTO 生成地址，避免全量目录传输头像 Base64。
+	query := DB.Model(&User{}).Select(
+		"id, external_id, username, nickname, auth_source, status, CASE WHEN auth_source = ? THEN CASE WHEN avatar_url <> '' THEN '1' END ELSE avatar_url END AS avatar_url",
+		AuthSourceLocal,
+	)
 
 	keyword := strings.TrimSpace(options.Keyword)
 	if keyword != "" {

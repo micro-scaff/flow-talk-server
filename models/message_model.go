@@ -430,13 +430,19 @@ func MarkConversationRead(userID int64, conversationID int64, lastReadMessageID 
 				return err
 			}
 		}
-		// 仅写客户端已展示的正常消息，并与游标事务一起提交；失败时客户端可安全重试。
+		// 只为已展示且尚未标记已读的正常消息写回执，重试保留原已读时间。
 		if len(receiptIDs) > 0 {
 			if err := tx.Exec(`INSERT INTO message_receipts (message_id, user_id, status, updated_at)
-     SELECT id, ?, ?, NOW() FROM messages
-     WHERE conversation_id = ? AND status = ? AND sender_id <> ? AND id <= ? AND id IN ?
-     ON DUPLICATE KEY UPDATE status = ?, updated_at = NOW()`,
-				userID, MessageReceiptRead, conversationID, MessageStatusNormal, userID, lastReadMessageID, receiptIDs, MessageReceiptRead).Error; err != nil {
+     SELECT messages.id, ?, ?, NOW() FROM messages
+     LEFT JOIN message_receipts AS existing
+       ON existing.message_id = messages.id AND existing.user_id = ? AND existing.status = ?
+     WHERE messages.conversation_id = ? AND messages.status = ? AND messages.sender_id <> ?
+       AND messages.id <= ? AND messages.id IN ? AND existing.id IS NULL
+     ON DUPLICATE KEY UPDATE
+       updated_at = IF(message_receipts.status = ?, message_receipts.updated_at, NOW()), status = ?`,
+				userID, MessageReceiptRead, userID, MessageReceiptRead,
+				conversationID, MessageStatusNormal, userID, lastReadMessageID, receiptIDs,
+				MessageReceiptRead, MessageReceiptRead).Error; err != nil {
 				return err
 			}
 		}

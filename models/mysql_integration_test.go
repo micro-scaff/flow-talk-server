@@ -90,6 +90,28 @@ func TestMySQLConversationLifecycle(t *testing.T) {
 	if err != nil || len(receipts) != 1 || receipts[0].Status != MessageReceiptRead {
 		t.Fatalf("read transaction did not write receipt: %+v %v", receipts, err)
 	}
+	t.Run("read receipt retries preserve existing read time", func(t *testing.T) {
+		if err := MarkMessageUnread(second.ID, member.ID); err != nil {
+			t.Fatal(err)
+		}
+		messageIDs := []int64{first.ID, second.ID}
+		originalTime := time.Date(2001, time.January, 1, 0, 0, 0, 0, cfg.Loc)
+		if err := DB.Model(&MessageReceipt{}).Where("user_id = ? AND message_id IN ?", member.ID, messageIDs).
+			UpdateColumn("updated_at", originalTime).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := MarkConversationRead(member.ID, group.ID, second.ID, messageIDs...); err != nil {
+			t.Fatal(err)
+		}
+		var updated []MessageReceipt
+		if err := DB.Where("user_id = ? AND message_id IN ?", member.ID, messageIDs).Order("message_id").Find(&updated).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(updated) != 2 || updated[0].Status != MessageReceiptRead || !updated[0].UpdatedAt.Equal(originalTime) ||
+			updated[1].Status != MessageReceiptRead || !updated[1].UpdatedAt.After(originalTime) {
+			t.Fatalf("expected stable read time and unread-to-read transition: %+v", updated)
+		}
+	})
 	if matches, err := SearchMyMessages(member.ID, "%", 20); err != nil || len(matches) != 1 || matches[0].ID != first.ID {
 		t.Fatalf("search should treat percent literally: %+v %v", matches, err)
 	}

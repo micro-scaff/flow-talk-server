@@ -77,7 +77,7 @@
                 "username": "alice",
                 "password": "123456",
                 "nickname": "Alice",
-                "avatar_base64": "data:image/png;base64,iVBORw0KGgo="
+                "avatar_base64": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC"
               }
             }
           }
@@ -98,7 +98,7 @@
                       "id": 1,
                       "username": "alice",
                       "nickname": "Alice",
-                      "avatar_url": "https://example.com/avatar.png",
+                      "avatar_url": "/api/static/user-avatars/1",
                       "auth_source": "local",
                       "status": 1
                     }
@@ -161,7 +161,7 @@
                       "id": 1,
                       "username": "alice",
                       "nickname": "Alice",
-                      "avatar_url": "https://example.com/avatar.png",
+                      "avatar_url": "/api/static/user-avatars/1",
                       "auth_source": "local",
                       "status": 1
                     }
@@ -213,7 +213,7 @@
                     "id": 1,
                     "username": "alice",
                     "nickname": "Alice",
-                    "avatar_url": "https://example.com/avatar.png",
+                    "avatar_url": "/api/static/user-avatars/1",
                     "auth_source": "local",
                     "status": 1
                   },
@@ -465,7 +465,7 @@
                       "id": 1,
                       "username": "alice",
                       "nickname": "Alice",
-                      "avatar_url": "https://example.com/avatar.png",
+                      "avatar_url": "/api/static/user-avatars/1",
                       "auth_source": "local",
                       "status": 1
                     }
@@ -862,7 +862,6 @@
                       "user_id": 1,
                       "username": "alice",
                       "nickname": "Alice",
-                      "avatar_url": "https://example.com/avatar.png",
                       "auth_source": "local",
                       "status": 1,
                       "online": true,
@@ -1919,6 +1918,7 @@
           "资源"
         ],
         "summary": "读取受控媒体资源",
+        "description": "本地头像使用 user-avatars/{id} 路径，通过登录后签发的媒体会话 Cookie 或 Bearer token 访问。",
         "responses": {
           "200": {
             "description": "媒体资源"
@@ -1944,7 +1944,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "上传结果中 /api/static/ 之后的媒体路径"
+            "description": "媒体地址中 /api/static/ 之后的路径"
           }
         ]
       },
@@ -2155,8 +2155,8 @@
           },
           "avatar_base64": {
             "type": "string",
-            "description": "头像 base64 字符串，可传 data URL 或纯 base64；解码后的图片大小不能超过 10 MiB",
-            "example": "data:image/png;base64,iVBORw0KGgo="
+            "description": "本地头像，可传 data URL 或纯 Base64。服务端按解码内容识别 BMP、GIF、JPEG、PNG、WebP，大小上限为 10 MiB。",
+            "example": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC"
           }
         }
       },
@@ -2200,8 +2200,8 @@
           },
           "avatar_url": {
             "type": "string",
-            "description": "头像地址",
-            "example": "https://example.com/avatar.png"
+            "description": "本地用户的受控媒体地址 /api/static/user-avatars/{id}，或外部用户由身份提供方提供的头像地址",
+            "example": "/api/static/user-avatars/1"
           },
           "auth_source": {
             "type": "string",

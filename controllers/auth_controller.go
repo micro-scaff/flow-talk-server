@@ -26,7 +26,7 @@ type RegisterRequest struct {
 	Password string `json:"password" binding:"required"`
 	// Nickname 不传时 model 层会默认使用 username。
 	Nickname string `json:"nickname"`
-	// AvatarBase64 按资源文档要求直接保存 base64，不再通过注册接口上传头像文件。
+	// AvatarBase64 是可选的头像图片，校验后保存为 Base64。
 	AvatarBase64 string `json:"avatar_base64"`
 }
 
@@ -116,7 +116,7 @@ func writeModelError(c *gin.Context, err error) {
 	case errors.Is(err, models.ErrValidation):
 		responses.Error(c, http.StatusBadRequest, "参数校验失败")
 	case errors.Is(err, models.ErrInvalidAvatarBase64):
-		responses.Error(c, http.StatusBadRequest, "头像 base64 不合法")
+		responses.Error(c, http.StatusBadRequest, "头像格式不受支持或编码无效")
 	case errors.Is(err, models.ErrAvatarTooLarge):
 		responses.Error(c, http.StatusRequestEntityTooLarge, "头像大小不能超过 10 MB")
 	case errors.Is(err, models.ErrInvalidCredentials):

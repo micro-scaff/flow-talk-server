@@ -43,7 +43,7 @@ var (
 	ErrInvalidResourceType = errors.New("无效资源类型")
 	// ErrInvalidResourceFile 表示文件名、后缀或文件内容不符合当前版本规则。
 	ErrInvalidResourceFile = errors.New("无效资源文件")
-	// ErrInvalidAvatarBase64 表示注册头像不是合法 base64 字符串。
+	// ErrInvalidAvatarBase64 表示头像的编码或图片格式不受支持。
 	ErrInvalidAvatarBase64 = errors.New("无效头像 base64")
 	// ErrAvatarTooLarge 表示头像解码后的原始内容超过 10 MiB。
 	ErrAvatarTooLarge = errors.New("头像大小超过 10 MB")
@@ -339,21 +339,28 @@ func ReadUserAvatar(userID int64) ([]byte, string, error) {
 	if err := DB.Select("avatar_url").Where("auth_source = ?", AuthSourceLocal).First(&user, userID).Error; err != nil {
 		return nil, "", err
 	}
-	value := stringValue(user.AvatarURL)
-	if _, tail, found := strings.Cut(value, ","); found {
-		value = tail
+	return decodeUserAvatar(stringValue(user.AvatarURL))
+}
+
+func decodeUserAvatar(value string) ([]byte, string, error) {
+	// 兼容已有的纯 Base64 与 data URL 记录。类型由实际内容判断。
+	if _, encoded, found := strings.Cut(value, ","); found {
+		value = encoded
 	}
 	value = strings.TrimSpace(value)
 	image, err := base64.StdEncoding.DecodeString(value)
 	if err != nil {
 		image, err = base64.RawStdEncoding.DecodeString(value)
 	}
-	if err != nil || len(image) == 0 || int64(len(image)) > MaxAvatarBytes {
+	if err != nil || len(image) == 0 {
 		return nil, "", ErrInvalidAvatarBase64
+	}
+	if int64(len(image)) > MaxAvatarBytes {
+		return nil, "", ErrAvatarTooLarge
 	}
 	mime := http.DetectContentType(image)
 	switch mime {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
+	case "image/bmp", "image/gif", "image/jpeg", "image/png", "image/webp":
 		return image, mime, nil
 	default:
 		return nil, "", ErrInvalidAvatarBase64
@@ -379,33 +386,16 @@ func matchesResourceSignature(ext string, data []byte) bool {
 	}
 }
 
-// NormalizeAvatarBase64 校验注册头像 base64。
-// 文档要求头像“直接转换为 base64 存储”，所以这里不落文件，只确认字符串可解码后原样保存。
+// NormalizeAvatarBase64 校验和读取头像时使用相同的格式及大小限制，保留现有存储形式。
 func NormalizeAvatarBase64(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", nil
 	}
 
-	encoded := value
-	if comma := strings.Index(value, ","); comma >= 0 {
-		// 支持前端常见 data URL：data:image/png;base64,xxxx。
-		// 实际解码时只取逗号后的 base64 数据，但数据库仍保存原始字符串，方便前端直接展示。
-		encoded = value[comma+1:]
-	}
-	encoded = strings.TrimSpace(encoded)
-	if encoded == "" {
-		return "", ErrInvalidAvatarBase64
-	}
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	_, _, err := decodeUserAvatar(value)
 	if err != nil {
-		decoded, err = base64.RawStdEncoding.DecodeString(encoded)
-		if err != nil {
-			return "", ErrInvalidAvatarBase64
-		}
-	}
-	if int64(len(decoded)) > MaxAvatarBytes {
-		return "", ErrAvatarTooLarge
+		return "", err
 	}
 	return value, nil
 }
