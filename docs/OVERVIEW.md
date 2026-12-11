@@ -725,7 +725,7 @@ GET /api/ws?ticket={ticket}&device_id={device_id}
 
 ## 当前实现边界
 
-- 按当前项目交付约束，前后端业务源码均不保留自动化测试文件；`go test ./...` 在服务端用于全包编译检查，前端使用类型检查、ESLint 和生产构建校验。关键权限、事务、幂等和多实例行为仍应在独立验收环境执行端到端验证。
+- 服务端自动化测试放在根目录 `__test__/`，由 `make test` 运行。权限、事务、幂等、HTTP/WebSocket 与跨实例广播的集成用例使用隔离的 MySQL 和 Redis。 [测试指南](./testing/README.md)
 - 服务端不执行自动建表、结构迁移或种子数据初始化。
 - `user_devices` 按 `(user_id, device_id)` 保存设备上报。删除设备记录只清除该记录。
 - WebSocket 采用尽力实时投递：慢连接队列满、服务重启或 Pub/Sub 短暂故障时不会重放，客户端必须用 HTTP 快照和历史消息收敛状态。

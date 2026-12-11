@@ -10,8 +10,11 @@ TARGET_ARCH ?= amd64
 PACKAGE_NAME := flow-talk-server-linux-$(TARGET_ARCH)
 PACKAGE_DIR := $(CURDIR)/dist/$(PACKAGE_NAME)
 PACKAGE_ARCHIVE := $(CURDIR)/dist/$(PACKAGE_NAME).tar.gz
+GO_TEST_FLAGS ?= -count=1
+# Go wildcard package patterns skip the underscored tree. Pass each test directory explicitly.
+TEST_PACKAGES := $(patsubst %/,%,$(sort $(dir $(shell find ./__test__ -type d -name testdata -prune -o -type f -name '*_test.go' -print))))
 
-.PHONY: run build package tidy test vet fresh install-fresh
+.PHONY: run build package tidy test vet test-packages check-test-packages fresh install-fresh
 
 run:
 	$(GO_ENV) go run .
@@ -31,11 +34,17 @@ package: test
 tidy:
 	$(GO_ENV) go mod tidy
 
-test:
-	$(GO_ENV) go test ./...
+check-test-packages:
+	@test -n "$(TEST_PACKAGES)" || { echo "No Go test packages found under __test__" >&2; exit 1; }
 
-vet:
-	$(GO_ENV) go vet ./...
+test-packages: check-test-packages
+	@printf '%s\n' $(TEST_PACKAGES)
+
+test: check-test-packages
+	$(GO_ENV) go run ./__test__/run-go-tests.go $(GO_TEST_FLAGS) ./... $(TEST_PACKAGES)
+
+vet: check-test-packages
+	$(GO_ENV) go vet ./... ./__test__ $(TEST_PACKAGES)
 
 fresh:
 	@if [ -x "$(FRESH_BIN)" ]; then \

@@ -1,0 +1,68 @@
+name: Go tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GO_PROXY: https://proxy.golang.org,direct
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: flow-talk-ci-root
+          MYSQL_DATABASE: flow_talk_test_ci
+          MYSQL_USER: flow_talk_ci
+          MYSQL_PASSWORD: flow-talk-ci
+        ports:
+          - 3306
+        options: >-
+          --health-cmd "mysql --protocol=TCP -h 127.0.0.1 -u flow_talk_ci --password=flow-talk-ci flow_talk_test_ci -e 'SELECT 1'"
+          --health-start-period 30s
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:8.4-alpine
+        ports:
+          - 6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prepare test database
+        shell: bash
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          MYSQL_PWD: flow-talk-ci
+        run: |
+          python3 -B __test__/schema.py |
+            docker exec -i --env MYSQL_PWD "$MYSQL_CONTAINER" mysql --user=flow_talk_ci flow_talk_test_ci
+      - name: Run Go tests with MySQL and Redis
+        shell: bash
+        env:
+          FLOW_TALK_TEST_DSN: 'flow_talk_ci:flow-talk-ci@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/flow_talk_test_ci?parseTime=true&charset=utf8mb4'
+          FLOW_TALK_TEST_REDIS_ADDR: '127.0.0.1:${{ job.services.redis.ports[6379] }}'
+        run: |
+          test_log="$RUNNER_TEMP/flow-talk-go-test.log"
+          make test GO_TEST_FLAGS='-count=1 -v' | tee "$test_log"
+          grep -E '^--- PASS: TestMySQLConversationLifecycle \(' "$test_log"
+          grep -E '^--- PASS: TestMySQLMessageSearchAndHistoryPagination \(' "$test_log"
+          grep -E '^--- PASS: TestHTTPAndWebSocketWithMySQL \(' "$test_log"
+          grep -F 'Redis integration uses separate sender and recipient routers' "$test_log"
+      - name: Vet production and test packages
+        run: make vet

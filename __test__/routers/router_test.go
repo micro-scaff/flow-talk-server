@@ -1,4 +1,4 @@
-package routers
+package routers_test
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"flow-talk/models"
+	"flow-talk/routers"
 
 	"github.com/gin-gonic/gin"
 	mySqlDriver "github.com/go-sql-driver/mysql"
@@ -22,7 +23,7 @@ import (
 
 func TestReleaseRoutesRejectDemoAndMissingCredentials(t *testing.T) {
 	engine := gin.New()
-	InitRouter(engine, models.AppConfig{HTTP: models.HTTPConfig{Mode: gin.ReleaseMode}, DemoAuthEnabled: true})
+	routers.InitRouter(engine, models.AppConfig{HTTP: models.HTTPConfig{Mode: gin.ReleaseMode}, DemoAuthEnabled: true})
 	for _, check := range []struct {
 		method, path, body string
 		status             int
@@ -55,6 +56,7 @@ func TestHTTPAndWebSocketWithMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = models.CloseDB() })
+	t.Setenv("FLOW_TALK_MEDIA_DIR", t.TempDir())
 
 	cfg := models.AppConfig{
 		HTTP: models.HTTPConfig{Mode: gin.ReleaseMode},
@@ -71,13 +73,14 @@ func TestHTTPAndWebSocketWithMySQL(t *testing.T) {
 	}
 	makeServer := func() *httptest.Server {
 		engine := gin.New()
-		InitRouter(engine, cfg)
+		routers.InitRouter(engine, cfg)
 		server := httptest.NewServer(engine)
 		t.Cleanup(server.Close)
 		return server
 	}
 	sender, recipient := makeServer(), (*httptest.Server)(nil)
 	if cfg.Redis.Enabled {
+		t.Log("Redis integration uses separate sender and recipient routers")
 		recipient = makeServer()
 	} else {
 		recipient = sender

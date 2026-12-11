@@ -1,9 +1,10 @@
-package controllers
+package controllers_test
 
 import (
 	"encoding/json"
 	"testing"
 
+	"flow-talk/controllers"
 	"flow-talk/models"
 )
 
@@ -14,7 +15,7 @@ func TestDeliverConversationChangedToLocalHubTargetsRecipients(t *testing.T) {
 	hub.Add(recipient)
 	hub.Add(nonRecipient)
 
-	DeliverConversationChangedToLocalHub(hub, models.ConversationChangedEvent{
+	controllers.DeliverConversationChangedToLocalHub(hub, models.ConversationChangedEvent{
 		UserIDs: []int64{8},
 		Change: models.ConversationChangedPayload{
 			ConversationID: 16,

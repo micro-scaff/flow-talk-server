@@ -1,10 +1,12 @@
-package middlewares
+package middlewares_test
 
 import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"flow-talk/middlewares"
 
 	"github.com/gin-gonic/gin"
 )
@@ -13,10 +15,10 @@ func TestLimitAPIRequestBodyWithPathLimits(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	router := gin.New()
-	router.Use(LimitAPIRequestBodyWithPathLimits(
-		DefaultMaxAPIRequestBodyBytes,
+	router.Use(middlewares.LimitAPIRequestBodyWithPathLimits(
+		middlewares.DefaultMaxAPIRequestBodyBytes,
 		map[string]int64{
-			"/api/auth/register": MaxRegisterRequestBodyBytes,
+			"/api/auth/register": middlewares.MaxRegisterRequestBodyBytes,
 		},
 	))
 	router.POST("/api/auth/register", func(c *gin.Context) {
@@ -26,7 +28,7 @@ func TestLimitAPIRequestBodyWithPathLimits(t *testing.T) {
 		c.Status(http.StatusNoContent)
 	})
 
-	body := bytes.Repeat([]byte("a"), int(DefaultMaxAPIRequestBodyBytes+1))
+	body := bytes.Repeat([]byte("a"), int(middlewares.DefaultMaxAPIRequestBodyBytes+1))
 
 	t.Run("allows larger registration payload", func(t *testing.T) {
 		request := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewReader(body))

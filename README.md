@@ -53,6 +53,7 @@ make run GO_PROXY=https://proxy.golang.org,direct
 
 - [项目总览](./docs/OVERVIEW.md)：能力、架构、数据模型和业务流程
 - [OpenAPI](./docs/openapi.json)：接口定义
+- [测试指南](./docs/testing/README.md)：测试命令、目录和集成环境
 - [前端对接文档](./docs/前端对接文档.md)：客户端接入说明
 - [数据库文档](./docs/数据库)：建表与数据关系
 - [部署指南](./docs/部署指南.md)：生产部署参考

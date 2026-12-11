@@ -1,22 +1,24 @@
-package models
+package models_test
 
 import (
 	"reflect"
 	"testing"
+
+	"flow-talk/models"
 )
 
 func TestMemoryRealtimeBusPublishesConversationChanged(t *testing.T) {
-	bus := NewMemoryRealtimeBus()
-	want := ConversationChangedEvent{
+	bus := models.NewMemoryRealtimeBus()
+	want := models.ConversationChangedEvent{
 		UserIDs: []int64{1, 2, 3},
-		Change: ConversationChangedPayload{
+		Change: models.ConversationChangedPayload{
 			ConversationID: 16,
-			ChangeType:     ConversationChangeMembers,
+			ChangeType:     models.ConversationChangeMembers,
 		},
 	}
 
-	var received ConversationChangedEvent
-	if err := bus.SubscribeConversationChanged(func(event ConversationChangedEvent) {
+	var received models.ConversationChangedEvent
+	if err := bus.SubscribeConversationChanged(func(event models.ConversationChangedEvent) {
 		received = event
 	}); err != nil {
 		t.Fatalf("SubscribeConversationChanged() error = %v", err)
